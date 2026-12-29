@@ -48,6 +48,46 @@ set(FW_SHIM_RC "${CMAKE_CURRENT_BINARY_DIR}/fw_shim_embed.rc")
 file(WRITE "${FW_SHIM_RC}" "FW_LATEWARP_SHIM RCDATA \"fw_nvngx.dll\"\n")
 
 # ---------------------------------------------------------------------------
+# 2b. Offline HLSL shader compilation (fxc.exe -> static DXBC headers)
+#     Eliminates ~2.5-2.9s first-frame runtime D3DCompile freeze.
+# ---------------------------------------------------------------------------
+file(GLOB FW_FXC_HINTS LIST_DIRECTORIES true "C:/Program Files (x86)/Windows Kits/10/bin/10.*/x64")
+list(SORT FW_FXC_HINTS ORDER DESCENDING)
+find_program(FW_FXC_EXE fxc HINTS "$ENV{WindowsSdkVerBinPath}x64" ${FW_FXC_HINTS} REQUIRED)
+message(STATUS "Found fxc.exe for offline shader compilation: ${FW_FXC_EXE}")
+
+set(FW_SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders")
+file(MAKE_DIRECTORY "${FW_SHADER_OUT_DIR}")
+
+set(FW_SHADER_NAMES
+  hud_mask
+  hud_compose
+  edges
+  weapon_layer
+  depth24
+  hold
+  debug
+  background
+)
+set(FW_GENERATED_SHADER_HEADERS "")
+foreach(SH_NAME IN LISTS FW_SHADER_NAMES)
+  set(SH_SRC_REL "src/shaders/${SH_NAME}.hlsl")
+  set(SH_SRC_ABS "${CMAKE_CURRENT_SOURCE_DIR}/${SH_SRC_REL}")
+  set(SH_OUT_ABS "${FW_SHADER_OUT_DIR}/fw_cs_${SH_NAME}.h")
+  file(RELATIVE_PATH SH_OUT_REL "${CMAKE_CURRENT_SOURCE_DIR}" "${SH_OUT_ABS}")
+  add_custom_command(
+    OUTPUT "${SH_OUT_ABS}"
+    COMMAND "${FW_FXC_EXE}" /nologo /T cs_5_0 /E main /O3 /Vn "g_fw_cs_${SH_NAME}" /Fh "${SH_OUT_REL}" "${SH_SRC_REL}"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    DEPENDS "${SH_SRC_ABS}"
+    COMMENT "Offline compiling HLSL shader ${SH_NAME}.hlsl (cs_5_0 /O3)"
+    VERBATIM
+  )
+  list(APPEND FW_GENERATED_SHADER_HEADERS "${SH_OUT_ABS}")
+endforeach()
+add_custom_target(fw_compiled_shaders DEPENDS ${FW_GENERATED_SHADER_HEADERS})
+
+# ---------------------------------------------------------------------------
 # 3. Main standalone dxgi.dll proxy (zero ReShade, zero UI menu, pure INI)
 # ---------------------------------------------------------------------------
 add_library(fw_dxgi_proxy SHARED
@@ -63,7 +103,7 @@ add_library(fw_dxgi_proxy SHARED
   src/version_info.rc
   "${FW_SHIM_RC}"
 )
-add_dependencies(fw_dxgi_proxy fw_shim)
+add_dependencies(fw_dxgi_proxy fw_shim fw_compiled_shaders)
 
 set_target_properties(fw_dxgi_proxy PROPERTIES
   OUTPUT_NAME "dxgi"
@@ -77,6 +117,7 @@ target_include_directories(fw_dxgi_proxy PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/src"
   "${CMAKE_CURRENT_SOURCE_DIR}/third_party/Streamline/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/third_party/DLSS/include"
+  "${FW_SHADER_OUT_DIR}"
   "$<TARGET_FILE_DIR:fw_shim>"
 )
 

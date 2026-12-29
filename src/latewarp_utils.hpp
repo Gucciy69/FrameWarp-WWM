@@ -21,8 +21,9 @@
 namespace fw::latewarp {
 
 inline bool SignedByNvidia(const std::wstring& path) {
-  const HMODULE wintrust = LoadLibraryExW(L"wintrust.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-  const HMODULE crypt32 = LoadLibraryExW(L"crypt32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  // One process-lifetime reference per library, shared by all generations.
+  static const HMODULE wintrust = LoadLibraryExW(L"wintrust.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  static const HMODULE crypt32 = LoadLibraryExW(L"crypt32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
   if (!wintrust || !crypt32) return false;
   const auto pWinVerifyTrust =
       reinterpret_cast<LONG(WINAPI*)(HWND, GUID*, LPVOID)>(GetProcAddress(wintrust, "WinVerifyTrust"));
@@ -51,7 +52,7 @@ inline bool SignedByNvidia(const std::wstring& path) {
         if (signer->csCertChain > 0 && signer->pasCertChain[0].pCert) {
           wchar_t name[256]{};
           pCertGetNameStringW(signer->pasCertChain[0].pCert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, nullptr, name, 256);
-          nvidia = std::wstring(name) == L"NVIDIA Corporation";
+          nvidia = std::wcscmp(name, L"NVIDIA Corporation") == 0;
         }
   data.dwStateAction = WTD_STATEACTION_CLOSE;
   pWinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &action, &data);
@@ -99,7 +100,7 @@ inline bool VerifyFileContents(const std::filesystem::path& file, const uint8_t*
 
 // Extracts embedded RCDATA resource FW_LATEWARP_SHIM to
 // %LOCALAPPDATA%\FrameWarp\shim\<size>-<fnv1a64>\fw_nvngx.dll.
-inline std::wstring ExtractShim() {
+inline std::wstring ExtractShim(const std::atomic_bool& cancel) {
   HMODULE self = fw::g_self_module;
   if (self == nullptr) {
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -125,6 +126,7 @@ inline std::wstring ExtractShim() {
   std::error_code error;
   if (std::filesystem::exists(file, error) && VerifyFileContents(file, bytes, size)) return file.wstring();
 
+  if (cancel.load(std::memory_order_acquire)) return {};
   std::filesystem::create_directories(dir, error);
   const std::filesystem::path temp = dir / (std::wstring(L"fw_nvngx.dll.") + std::to_wstring(GetCurrentProcessId()) +
                                             L"." + std::to_wstring(GetCurrentThreadId()) + L".tmp");
@@ -146,10 +148,11 @@ inline std::wstring ExtractShim() {
     total_written += chunk;
   }
   CloseHandle(h);
-  if (!write_ok || total_written != size ||
+  if (cancel.load(std::memory_order_acquire) || !write_ok || total_written != size ||
       !MoveFileExW(temp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
     DeleteFileW(temp.c_str());
   }
+  if (cancel.load(std::memory_order_acquire)) return {};
   if (!VerifyFileContents(file, bytes, size)) {
     fw::log::Printf(fw::log::Level::kError,
                     "FrameWarp: companion shim content verification failed at %ls; refusing to load.", file.c_str());

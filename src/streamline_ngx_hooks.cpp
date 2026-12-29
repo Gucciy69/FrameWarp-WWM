@@ -19,7 +19,7 @@ namespace fw {
 namespace {
 
 bool Stopping() {
-  return g_process_terminating.load(std::memory_order_acquire);
+  return t_background || g_process_terminating.load(std::memory_order_acquire);
 }
 
 PFun_slSetConstants* g_constants = nullptr;
@@ -91,7 +91,7 @@ sl::Result GetFeatureFunction(sl::Feature feature, const char* name, void*& func
 
 sl::Result Shutdown() {
   const auto previous = g_marker.exchange(nullptr, std::memory_order_acq_rel);
-  if (!Stopping()) proxy::Observe([] { OnSlShutdown(); });
+  if (!g_process_terminating.load()) proxy::Observe([] { OnSlShutdown(); });
   const auto result = g_shutdown();
   if (result != sl::Result::eOk && previous) {
     PFun_slPCLSetMarker* empty = nullptr;
@@ -209,7 +209,7 @@ struct Ngx {
                                              NVSDK_NGX_Parameter* params, NVSDK_NGX_Handle** out) {
       const auto real = reinterpret_cast<CreateFn>(create.slots[Gen].load(std::memory_order_acquire));
       if (!real) return NVSDK_NGX_Result_Fail;
-      if (list) ObserveD3D12Ngx();
+      if (list && !Stopping()) ObserveD3D12Ngx();
       hook::Nesting outer(t_create);
       const auto result = real(list, feature, params, out);
       if (!outer.level && NVSDK_NGX_SUCCEED(result) && feature == NVSDK_NGX_Feature_FrameGeneration &&
@@ -223,7 +223,7 @@ struct Ngx {
                                                PFN_NVSDK_NGX_ProgressCallback callback) {
       const auto real = reinterpret_cast<EvaluateFn>(evaluate.slots[Gen].load(std::memory_order_acquire));
       if (!real) return NVSDK_NGX_Result_Fail;
-      if (list) ObserveD3D12Ngx();
+      if (list && !Stopping()) ObserveD3D12Ngx();
       hook::Nesting outer(t_evaluate);
       const auto result = real(list, handle, params, callback);
       if (!outer.level && NVSDK_NGX_SUCCEED(result) && handle && !Stopping()) {
@@ -238,7 +238,7 @@ struct Ngx {
     static NVSDK_NGX_Result NVSDK_CONV Release(NVSDK_NGX_Handle* handle) {
       const auto real = reinterpret_cast<ReleaseFn>(release.slots[Gen].load(std::memory_order_acquire));
       if (!real) return NVSDK_NGX_Result_Fail;
-      if (handle) ObserveD3D12Ngx();
+      if (handle && !Stopping()) ObserveD3D12Ngx();
       hook::Nesting outer(t_release);
       if (!outer.level && handle && !Stopping()) proxy::Observe([&] { Handles().Erase(handle); });
       return real(handle);
@@ -278,7 +278,7 @@ struct Ngx {
 };
 
 void Scan(bool immediate) {
-  if (Stopping() || !IsEnabled()) return;
+  if (g_process_terminating.load() || !IsEnabled()) return;
   static std::atomic_flag scanning = ATOMIC_FLAG_INIT;
   if (scanning.test_and_set(std::memory_order_acquire)) return;
   struct EndScan {

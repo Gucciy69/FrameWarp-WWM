@@ -90,6 +90,7 @@ void InitializeObservers() {
       fw::log::Warn("DXGI: cannot keep callbacks resident; forwarding only");
       return;
     }
+    if (!fw::StartObservers()) return;
     g_observe = true;
     fw::InstallStreamlineAndNgxHooks();
   });
@@ -104,7 +105,7 @@ HRESULT CreateFactory(REFIID iid, void** out, Args... args) {
     return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
   }
   const auto real = reinterpret_cast<FactoryFn>(g_dxgi_procs[Index]);
-  if (t_initializing || fw::g_process_terminating.load(std::memory_order_acquire))
+  if (t_initializing || fw::t_background || fw::g_process_terminating.load(std::memory_order_acquire))
     return real(args..., iid, out);
 
   fw::proxy::Observe([] { std::call_once(g_core_once, InitializeObservers); });

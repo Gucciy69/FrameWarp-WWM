@@ -8,6 +8,15 @@
 
 namespace fw {
 
+// Private threads still forward native calls but never feed the observers.
+inline thread_local bool t_background = false, t_time_forward = false;
+inline double ClockMs() noexcept {
+  LARGE_INTEGER now{}, frequency{};
+  QueryPerformanceFrequency(&frequency);
+  QueryPerformanceCounter(&now);
+  return double(now.QuadPart) * 1000.0 / double(frequency.QuadPart);
+}
+
 inline HMODULE g_self_module = nullptr;
 inline std::atomic<bool> g_process_terminating{false};
 

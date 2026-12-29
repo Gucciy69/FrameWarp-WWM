@@ -18,10 +18,11 @@ namespace fw {
 
 // Called once outside DllMain loader lock (e.g., on first DXGI factory call).
 void InitCore(HMODULE self_module);
+bool StartObservers();
 
 // Called on process exit or explicit teardown.
 // If process_terminating is true (any DLL_PROCESS_DETACH),
-// must NOT WaitIdle, FreeLibrary, or detach hooks -- only flush/close trace & log files.
+// only set atomic stop flags. No waiting, release, logging, or flushing.
 void ShutdownCore(bool process_terminating);
 
 // Returns the loaded configuration (immutable after InitCore).

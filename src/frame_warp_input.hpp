@@ -15,6 +15,9 @@
 #include <vector>
 
 #include "fw_hook.hpp"
+#include "fw_lifecycle.hpp"
+#include "fw_common.hpp"
+#include <utility>
 #include "fw_log.hpp"
 
 namespace fw::input {
@@ -57,7 +60,10 @@ inline std::atomic<uint64_t> g_passed{0}, g_kept{0};
 
 inline HMODULE g_module = nullptr;
 inline HWND g_window = nullptr;
-inline DWORD g_thread = 0;
+inline std::atomic<DWORD> g_thread{0};
+inline HANDLE g_wake = nullptr, g_service = nullptr;
+inline std::atomic_bool g_closed{false}, g_exit{false};
+inline std::recursive_mutex g_registration;  // Includes the OS registration and mode publication.
 // What the game asked for: its target window (null: the focus), its flags, and the thread that asked.
 inline std::atomic<HWND> g_game_target{nullptr};
 inline std::atomic<DWORD> g_game_flags{0}, g_game_thread{0};
@@ -177,21 +183,6 @@ inline LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPA
   return DefWindowProcW(window, message, wparam, lparam);
 }
 
-inline DWORD WINAPI Thread(void* ready) {
-  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-  WNDCLASSW cls{};
-  cls.lpfnWndProc = WindowProc;
-  cls.hInstance = g_module;
-  cls.lpszClassName = L"FrameWarpMouseHost";
-  RegisterClassW(&cls);
-  g_window = CreateWindowExW(0, cls.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_module, nullptr);
-  SetEvent(static_cast<HANDLE>(ready));
-  if (g_window == nullptr) return 1;
-  MSG message;
-  while (GetMessageW(&message, nullptr, 0, 0) > 0) DispatchMessageW(&message);
-  return 0;
-}
-
 // The game's registration for the mouse with our window in its place. Not for one that is not plainly the mouse's.
 inline bool Ours(RAWINPUTDEVICE& device) {
   const DWORD kind = device.dwFlags & 0x30;
@@ -216,6 +207,8 @@ inline bool Ours(RAWINPUTDEVICE& device) {
 
 // The game's own registration again, as it asked for it.
 inline void GiveBack(const char* why) {
+  g_closed.store(true, std::memory_order_release);
+  std::lock_guard lock(g_registration);
   if (g_mode.exchange(static_cast<int>(Mode::kReadOnly), std::memory_order_acq_rel) !=
       static_cast<int>(Mode::kTaken))
     return;
@@ -233,7 +226,13 @@ inline void GiveBack(const char* why) {
 }
 
 inline BOOL WINAPI HookedRegister(PCRAWINPUTDEVICE devices, UINT count, UINT size) {
-  if (g_buffer_seen.load(std::memory_order_acquire) || devices == nullptr || size != sizeof(RAWINPUTDEVICE) ||
+  std::lock_guard lock(g_registration);
+  if (g_closed.load(std::memory_order_acquire) || g_buffer_seen.load(std::memory_order_acquire)) {
+    // Restore before forwarding any newer game registration, never after it.
+    GiveBack("takeover closed");
+    return g_real_register(devices, count, size);
+  }
+  if (devices == nullptr || size != sizeof(RAWINPUTDEVICE) ||
       count == 0 || count > 64 || g_mode.load(std::memory_order_acquire) == static_cast<int>(Mode::kReadOnly) ||
       g_window == nullptr)
     return g_real_register(devices, count, size);
@@ -245,7 +244,10 @@ inline BOOL WINAPI HookedRegister(PCRAWINPUTDEVICE devices, UINT count, UINT siz
     else if (Ours(mine[i])) taking = true;
   }
   if (!taking && !leaving) return g_real_register(devices, count, size);
-  if (taking && g_buffer_seen.load(std::memory_order_acquire)) return g_real_register(devices, count, size);
+  if (taking && (g_closed.load() || g_buffer_seen.load(std::memory_order_acquire))) {
+    GiveBack("takeover closed");
+    return g_real_register(devices, count, size);
+  }
   BOOL done = g_real_register(mine, count, size);
   if (!done && taking) {
     // Not with our window: as the game asked, and Frame Warp reads what it reads.
@@ -261,7 +263,7 @@ inline BOOL WINAPI HookedRegister(PCRAWINPUTDEVICE devices, UINT count, UINT siz
   }
   if (done) {
     g_mode.store(static_cast<int>(taking ? Mode::kTaken : Mode::kNone), std::memory_order_release);
-    if (taking && g_buffer_seen.load(std::memory_order_acquire)) {
+    if (taking && (g_closed.load() || g_buffer_seen.load(std::memory_order_acquire))) {
       GiveBack("the game reads its raw input with GetRawInputBuffer");
       return done;
     }
@@ -336,8 +338,9 @@ inline UINT WINAPI HookedGetData(HRAWINPUT input, UINT command, LPVOID data, PUI
 
 inline UINT WINAPI HookedGetBuffer(PRAWINPUT data, PUINT size, UINT header_size) {
   // The made-up handles never reach a buffer: permanently disable takeover once GetRawInputBuffer is observed.
-  g_buffer_seen.store(true, std::memory_order_release);
-  GiveBack("the game reads its raw input with GetRawInputBuffer");
+  if (!g_buffer_seen.exchange(true, std::memory_order_acq_rel) ||
+      g_mode.load(std::memory_order_acquire) == static_cast<int>(Mode::kTaken))
+    GiveBack("the game reads its raw input with GetRawInputBuffer");
   const UINT result = g_real_get_buffer(data, size, header_size);
   if (data != nullptr && result != UINT(-1) && result > 0 && header_size == sizeof(RAWINPUTHEADER)) {
     const auto* at = reinterpret_cast<const BYTE*>(data);
@@ -352,23 +355,18 @@ inline UINT WINAPI HookedGetBuffer(PRAWINPUT data, PUINT size, UINT header_size)
   }
   return result;
 }
-}  // namespace internal
-
-// Once, while Frame Warp is wanted: the hooks, the window, and the game's registration if it made one already.
-inline void Start(HMODULE module) {
-  using namespace internal;
-  if (g_started.exchange(true)) return;
-  g_module = module;
-  const HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-  const HANDLE thread = ready != nullptr ? CreateThread(nullptr, 0, Thread, ready, 0, &g_thread) : nullptr;
-  if (thread == nullptr || WaitForSingleObject(ready, 2000) != WAIT_OBJECT_0 || g_window == nullptr) {
-    Log(fw::log::Level::kWarn, "no window for the mouse; Frame Warp sees only what the game reads.");
-    if (ready) CloseHandle(ready);
-    if (thread) CloseHandle(thread);
+// Runs on the owner of the message window. No cross-thread ready handle.
+inline void Initialize() {
+  WNDCLASSW cls{};
+  cls.lpfnWndProc = WindowProc;
+  cls.hInstance = g_module;
+  cls.lpszClassName = L"FrameWarpMouseHost";
+  RegisterClassW(&cls);
+  g_window = CreateWindowExW(0, cls.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_module, nullptr);
+  if (!g_window || g_closed.load()) {
+    if (!g_window) Log(log::Level::kWarn, "could not create the mouse window");
     return;
   }
-  CloseHandle(ready);
-  CloseHandle(thread);
   const HMODULE user32 = GetModuleHandleW(L"user32.dll");
   const std::vector<fw::hook::HookItem> hooks = {
       {"RegisterRawInputDevices", reinterpret_cast<void**>(&g_real_register), reinterpret_cast<void*>(&HookedRegister)},
@@ -378,8 +376,10 @@ inline void Start(HMODULE module) {
     Log(fw::log::Level::kWarn, "the raw-input hooks did not go in; Frame Warp does not warp.");
     return;
   }
+  std::lock_guard lock(g_registration);
   g_hooked.store(true, std::memory_order_release);
-  if (g_buffer_seen.load(std::memory_order_acquire) ||
+  if (g_mode.load() == static_cast<int>(Mode::kTaken)) return;  // A game registration won the race.
+  if (g_closed.load() || g_buffer_seen.load(std::memory_order_acquire) ||
       g_mode.load(std::memory_order_acquire) == static_cast<int>(Mode::kReadOnly)) {
     g_mode.store(static_cast<int>(Mode::kReadOnly), std::memory_order_release);
     Log(fw::log::Level::kInfo,
@@ -396,7 +396,7 @@ inline void Start(HMODULE module) {
     return;
   }
   for (UINT i = 0; i < count; ++i) {
-    if (g_buffer_seen.load(std::memory_order_acquire)) {
+    if (g_closed.load() || g_buffer_seen.load(std::memory_order_acquire)) {
       g_mode.store(static_cast<int>(Mode::kReadOnly), std::memory_order_release);
       return;
     }
@@ -407,7 +407,7 @@ inline void Start(HMODULE module) {
     g_game_thread.store(0, std::memory_order_relaxed);
     if (g_real_register(&device, 1, sizeof(device))) {
       g_mode.store(static_cast<int>(Mode::kTaken), std::memory_order_release);
-      if (g_buffer_seen.load(std::memory_order_acquire)) {
+      if (g_closed.load() || g_buffer_seen.load(std::memory_order_acquire)) {
         GiveBack("the game reads its raw input with GetRawInputBuffer");
         return;
       }
@@ -426,11 +426,74 @@ inline void Start(HMODULE module) {
       "the game has not registered for the mouse's raw input yet; it is taken over when it does.");
 }
 
-// Restore the game's original mouse Raw Input registration (idempotent; safe when unavailable or faulted).
-inline void GiveBack(const char* reason) { internal::GiveBack(reason); }
+inline DWORD WINAPI Thread(void*) {
+  t_background = true;
+  g_thread.store(GetCurrentThreadId());
+  if (WaitForSingleObject(g_wake, INFINITE) != WAIT_OBJECT_0 || g_closed.load()) return 0;
+  {
+    CallbackLease lease;
+    if (!lease || g_closed.load()) return 0;
+    if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST))
+      Log(log::Level::kWarn, "could not raise mouse thread priority");
+    try { Initialize(); }
+    catch (...) { g_closed.store(true); }
+  }
+  while (g_window && g_hooked.load() && !g_closed.load()) {
+    const DWORD result = MsgWaitForMultipleObjectsEx(1, &g_wake, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    if (result != WAIT_OBJECT_0 + 1) break;
+    MSG msg{};
+    while (!g_closed.load() && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+      if (msg.message == WM_QUIT) { g_closed.store(true); break; }
+      DispatchMessageW(&msg);
+    }
+  }
+  if (!g_process_terminating.load()) {
+    GiveBack("input stopped");
+    if (g_window) DestroyWindow(g_window);
+  }
+  return 0;
+}
+}  // namespace internal
+
+// Reserve a sleeping thread outside Present. Only the first constants callback
+// activates it. Installation never waits behind the runtime worker or hook scan.
+inline bool Prepare(HMODULE module) {
+  using namespace internal;
+  g_module = module;
+  g_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  if (g_wake) g_service = CreateThread(nullptr, 0, Thread, nullptr, 0, nullptr);
+  if (!g_service && g_wake) CloseHandle(std::exchange(g_wake, nullptr));
+  return g_service != nullptr;
+}
+
+inline void Start() {
+  using namespace internal;
+  if (!g_closed.load(std::memory_order_acquire) && !g_started.exchange(true) && g_wake) SetEvent(g_wake);
+}
+
+// The window owner serializes the final GiveBack with registration and buffer reads.
+inline void CloseTakeover() { internal::g_closed.store(true, std::memory_order_release); }
+
+inline void RequestStop() {
+  using namespace internal;
+  CloseTakeover();
+  if (!g_exit.exchange(true) && g_wake) SetEvent(g_wake);
+}
+
+inline bool Stop() {
+  using namespace internal;
+  RequestStop();
+  if (g_service && WaitForSingleObject(g_service, INFINITE) != WAIT_OBJECT_0) return false;
+  if (g_service) CloseHandle(std::exchange(g_service, nullptr));
+  if (g_wake) CloseHandle(std::exchange(g_wake, nullptr));
+  return true;
+}
 
 inline void SetWindow(HWND window) { internal::g_fallback_window.store(window, std::memory_order_relaxed); }
-inline Mode CurrentMode() { return static_cast<Mode>(internal::g_mode.load(std::memory_order_relaxed)); }
+inline Mode CurrentMode() {
+  if (!internal::g_hooked.load(std::memory_order_acquire)) return Mode::kNone;
+  return static_cast<Mode>(internal::g_mode.load(std::memory_order_acquire));
+}
 inline bool Taken() { return CurrentMode() == Mode::kTaken; }
 
 // The counts the game has read so far (both routes).

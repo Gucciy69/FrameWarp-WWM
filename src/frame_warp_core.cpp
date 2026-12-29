@@ -6,7 +6,6 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
-#include <intrin.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -19,10 +18,12 @@
 #include <deque>
 #include <filesystem>
 #include <mutex>
+#include <new>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "fw_lifecycle.hpp"
 #include "frame_warp_input.hpp"
 #include "frame_warp_math.hpp"
 #include "frame_warp_runtime.hpp"
@@ -40,8 +41,30 @@ namespace math = fw::math;
 FrameWarpConfig g_config;
 std::once_flag g_init_once;
 std::atomic_bool g_enabled{false};
-std::atomic_bool g_located{false};
-std::atomic_bool g_faulted{false};
+using Microsoft::WRL::ComPtr;
+using runtime::WarpOutcome;
+WarmupSlot g_slot;
+struct Control {
+  HANDLE wake = nullptr, coordinator = nullptr, maintenance = nullptr, service_event = nullptr;
+  std::atomic_bool finish{false}, scan{false}, stop_service{false};
+  ComPtr<ID3D12Device> device;
+  ComPtr<IUnknown> identity;
+  ComPtr<ID3D12CommandQueue> queue;
+  runtime::Host* host = nullptr;
+  uint64_t epoch = 0;
+  runtime::WarmupTiming timing{};
+  bool reported = false;  // coordinator only between dispatch and recycle
+};
+Control* g_control = nullptr;  // Process lifetime. DllMain never touches it.
+std::atomic<IUnknown*> g_tag_device{nullptr};  // Comparison only. Never dereferenced.
+std::atomic<uint64_t> g_copy_epoch{1};
+std::atomic_bool g_invalid_batch{false};
+enum class StopPhase { Open, Draining, Done };
+std::atomic<StopPhase> g_stop{StopPhase::Open};
+std::atomic_bool g_cleanup_requested{false}, g_cleanup_safe{true};
+std::once_flag g_cleanup_once;
+thread_local bool t_stopping = false;
+
 std::atomic<uint64_t> g_generation{1};
 std::atomic<uint64_t> g_last_hook_poll{0};
 
@@ -169,20 +192,53 @@ uint64_t g_real_tick = 0;
 std::mutex g_generated_lock;
 std::deque<Generated> g_generated;
 
+void ClearInvalidBatch() {
+  if (!g_invalid_batch.exchange(false, std::memory_order_acq_rel)) return;
+  g_generated.clear();
+  g_real_tick = g_real_frame = 0;
+  g_real_matched = false;
+}
+
 constexpr int kCopies = 3;
-struct Retired {
-  Microsoft::WRL::ComPtr<ID3D12Resource> resource;
-  uint64_t retire_after;
+// These copies are referenced by the game's command lists. A Host fence does
+// not cover them. Keep displaced allocations until process exit.
+struct CoreState {
+  Copy copies[kKinds][kCopies];
+  ComPtr<ID3D12Resource> depth_staging;
+  ComPtr<IUnknown> copy_device;
+  uint64_t copy_epoch = 0;
 };
 
-// Heap-allocated COM & runtime container so CRT atexit never runs COM Release() under Loader Lock on process exit.
-struct CoreState {
-  runtime::Host host;
-  Copy copies[kKinds][kCopies];
-  std::vector<Retired> retired;
-  Microsoft::WRL::ComPtr<ID3D12Resource> depth_staging;
-  Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+struct RetainedCopies {
+  std::vector<ComPtr<ID3D12Resource>> resources;
+  uint64_t bytes = 0;
 };
+RetainedCopies* g_retained = nullptr;
+
+void Retain(ComPtr<ID3D12Resource>& resource) {
+  if (!resource) return;
+  ComPtr<ID3D12Device> device;
+  const auto desc = resource->GetDesc();
+  uint64_t bytes = 0;
+  if (SUCCEEDED(resource->GetDevice(IID_PPV_ARGS(&device)))) {
+    const auto size = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+    if (size != UINT64_MAX) bytes = size;
+  }
+  g_retained->resources.push_back(std::move(resource));
+  g_retained->bytes += bytes;
+}
+
+void RetainCopies(CoreState& state) {
+  for (auto& kind : state.copies)
+    for (auto& copy : kind) {
+      Retain(copy.resource);
+      copy = {};
+    }
+  Retain(state.depth_staging);
+  if (!g_retained->resources.empty())
+    log::Printf(log::Level::kInfo, "FrameWarp: retained game-list copies count=%zu bytes=%llu",
+                g_retained->resources.size(), g_retained->bytes);
+}
 std::atomic<CoreState*> g_state{nullptr};
 
 // ---- Counters & runtime config cache
@@ -193,7 +249,6 @@ struct Counters {
 };
 Counters g_counters;
 std::atomic<uint64_t> g_constants_tick{0}, g_last_log{0};
-std::atomic_bool g_constants_called{false};
 
 std::atomic_bool g_keep_hud{true};
 std::atomic<float> g_hold_near_m{0.75f};
@@ -216,15 +271,13 @@ int g_third_run = 0;
 constexpr double kThirdMouseDegrees = 0.5;
 constexpr double kThirdHoldReach = 1.3;
 
-// Command queue lock for state->queue access
-std::mutex g_queue_lock;
-
 void TripFault(const char* reason) {
   if (!g_faulted.exchange(true, std::memory_order_acq_rel)) {
     fw::log::Printf(fw::log::Level::kError, "FrameWarp: fault latched (%s); disabling all hooks and restoring mouse.",
                     reason != nullptr ? reason : "runtime fault");
   }
-  input::GiveBack(reason != nullptr ? reason : "runtime fault");
+  g_slot.cancel.store(true, std::memory_order_release);
+  input::RequestStop();
 }
 
 bool Counts(bool arrived, int64_t& x, int64_t& y) {
@@ -246,11 +299,6 @@ bool Counts(bool arrived, int64_t& x, int64_t& y) {
     }
     default: return false;
   }
-}
-
-void LocateRuntimeOnce(CoreState* state) {
-  if (state == nullptr || g_located.exchange(true)) return;
-  state->host.Locate(g_config.runtime_path, GetSelfDirectory(), GetExeDirectory());
 }
 
 bool CopyInto(CoreState* state, Copy& copy, ID3D12Resource* source, D3D12_RESOURCE_STATES state_before, Kind kind,
@@ -278,8 +326,7 @@ bool CopyInto(CoreState* state, Copy& copy, ID3D12Resource* source, D3D12_RESOUR
   if (copy.resource) {
     const D3D12_RESOURCE_DESC cd = copy.resource->GetDesc();
     if (cd.Width != sd.Width || cd.Height != sd.Height || cd.Format != format) {
-      state->retired.push_back({std::move(copy.resource), GetTickCount64() + 2000});
-      copy.resource.Reset();
+      Retain(copy.resource);
     }
   }
   if (!copy.resource) {
@@ -308,8 +355,7 @@ bool CopyInto(CoreState* state, Copy& copy, ID3D12Resource* source, D3D12_RESOUR
     device->GetCopyableFootprints(&sd, 0, 1, 0, &footprint, &rows, &row_size, &total);
     if (total == 0 || total == UINT64_MAX) return false;
     if (state->depth_staging && state->depth_staging->GetDesc().Width < total) {
-      state->retired.push_back({std::move(state->depth_staging), GetTickCount64() + 2000});
-      state->depth_staging.Reset();
+      Retain(state->depth_staging);
     }
     if (!state->depth_staging) {
       D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
@@ -353,7 +399,8 @@ bool CopyInto(CoreState* state, Copy& copy, ID3D12Resource* source, D3D12_RESOUR
 }
 
 const Copy* CopyFor(CoreState* state, Kind kind, uint32_t id, bool any, uint64_t gen) {
-  if (state == nullptr) return nullptr;
+  if (!state || state->copy_device.Get() != g_tag_device.load(std::memory_order_acquire) ||
+      state->copy_epoch != g_copy_epoch.load(std::memory_order_acquire)) return nullptr;
   const uint64_t now = GetTickCount64();
   const Copy* newest = nullptr;
   for (const Copy& c : state->copies[kind]) {
@@ -379,7 +426,6 @@ const Copy* DepthCopyFor(CoreState* state, uint32_t id, uint64_t gen, bool curre
 }
 
 // ---- Per-present outcome tracking, 32-frame failure pause, and CSV trace
-enum class Outcome { kNone, kWarped, kStill, kFailed, kPaused };
 std::mutex g_trace_lock;
 FILE* g_trace = nullptr;
 uint64_t g_trace_rows = 0;
@@ -395,29 +441,14 @@ void CloseTraceSafe() {
   g_trace_on.store(false, std::memory_order_relaxed);
 }
 
-struct Record {
+struct TraceRow {
   uint64_t present_us = 0, sample_us = 0;
   double drawn_us = 0, target_us = 0, shown_us = 0, game_ms = 0, mouse_ms = 0, heading_deg = 0, pitch_deg = 0;
   uint32_t count = 0, index = 0, id = 0;
   Outcome outcome = Outcome::kNone;
   const char* why = "";
 
-  ~Record() {
-    if (outcome == Outcome::kWarped || outcome == Outcome::kFailed) {
-      g_outcomes = (g_outcomes << 1) | (outcome == Outcome::kFailed ? 1u : 0u);
-      const int failed = static_cast<int>(__popcnt(static_cast<unsigned>(g_outcomes & 0xFFFFFFFFu)));
-      if (failed >= 6) {
-        g_pause_until = GetTickCount64() + 1000;
-        g_outcomes = 0;
-        if (g_pauses++ < 20) {
-          fw::log::Printf(fw::log::Level::kInfo,
-                          "FrameWarp: %d of the last 32 frames could not be warped (the last: %s); paused for a "
-                          "second, rather than frames warped and not by turns.",
-                          failed, why);
-        }
-      }
-    }
-    if (!g_trace_on.load(std::memory_order_relaxed)) return;
+  void Write() const {
     std::lock_guard lock(g_trace_lock);
     if (!g_trace_on.load(std::memory_order_relaxed)) return;
     if (g_trace == nullptr) {
@@ -447,19 +478,32 @@ struct Record {
   }
 };
 
-void LogNow(CoreState* state) {
-  if (state == nullptr) return;
+struct Record : TraceRow {
+  const uint64_t generation = g_generation.load(std::memory_order_acquire);
+  ~Record() {
+    if (generation != g_generation.load(std::memory_order_acquire)) return;
+    if (TrackOutcome(outcome, GetTickCount64(), g_outcomes, g_pause_until) && g_pauses++ < 20)
+      log::Printf(log::Level::kInfo, "FrameWarp: 6 failures in 32 frames, paused for 1 second (last: %s)", why);
+    if (g_trace_on.load(std::memory_order_relaxed))
+      log::Defer([row = static_cast<const TraceRow&>(*this)] { row.Write(); });
+  }
+};
+
+template<class... Args>
+void Summary(const char* format, Args... args) {
+  log::Defer([=] { log::Printf(log::Level::kInfo, format, args...); });
+}
+
+void LogNow(runtime::Host& host) {
   const uint64_t interval_ms = static_cast<uint64_t>(std::clamp(g_config.summary_interval_ms, 1000, 600000));
   const uint64_t now = GetTickCount64();
   uint64_t last = g_last_log.load(std::memory_order_relaxed);
   if (now - last < interval_ms || !g_last_log.compare_exchange_strong(last, now)) return;
   if (last == 0) return;
   auto& c = g_counters;
-  auto& host = state->host;
-  char text[4096];
-  std::lock_guard guard(g_lock);
-  std::snprintf(
-      text, sizeof(text),
+  std::unique_lock guard(g_lock, std::try_to_lock);
+  if (!guard) return;
+  Summary(
       "FrameWarp: %llu presents (%llu generated), warped %llu, still %llu, learning %llu, no mouse %llu, not in "
       "front %llu, no camera %llu, no depth %llu, refused %llu, HUD kept %llu; up %s, camera check %d/%d (off %.1f "
       "px), positions %d/%d (circling %.2f), lag %d, mouse x %d y %d (%.4g / %.4g deg a count), busy %llu; HUD found "
@@ -511,34 +555,288 @@ void LogNow(CoreState* state) {
   g_third_count = 0;
   g_moving_count = 0;
   g_mv_no_copy = g_mv_no_frame = g_mv_no_scale = 0;
-  fw::log::Write(fw::log::Level::kInfo, text);
   for (auto* counter :
        {&c.presents, &c.generated, &c.warped, &c.still, &c.learning, &c.no_mouse, &c.no_focus, &c.no_frame,
         &c.no_depth, &c.refused, &c.hud, &c.matched, &c.by_camera, &c.marker_other, &c.burst, &c.paused, &c.from_game})
     counter->store(0, std::memory_order_relaxed);
 }
 
-// SEH-guarded warp invocation: MUST NOT contain any local C++ objects with non-trivial destructors (/EHsc).
-int GuardedWarp(CoreState* state, ID3D12CommandQueue* queue, const runtime::Inputs& in) {
-  unsigned long code = 0;
-  __try {
-    return state->host.Warp(queue, in) ? 1 : 0;
-  } __except (code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
-    g_faulted.store(true, std::memory_order_release);
-    state->host.Crashed(code);
-    return -1;
+// Keep C++ objects out of the SEH boundaries. An SEH may strand a Host mutex,
+// so a fault permanently quarantines the whole slot.
+WarpOutcome InvokeWarp(runtime::Host* host, ID3D12CommandQueue* queue, const runtime::Inputs& in) noexcept {
+  try {
+    bool waiting = false;
+    if (host->Warp(queue, in, waiting)) return WarpOutcome::Submitted;
+    if (host->faulted()) return WarpOutcome::Fault;
+    return waiting ? WarpOutcome::WaitingForHud : WarpOutcome::Rejected;
+  } catch (...) {
+    return WarpOutcome::Fault;
   }
 }
 
-runtime::WaitResult ShutDownRuntime(CoreState* state) {
-  if (state == nullptr) return runtime::WaitResult::kCompleted;
-  if (g_faulted.load(std::memory_order_acquire)) return runtime::WaitResult::kFailed;
-  Microsoft::WRL::ComPtr<ID3D12CommandQueue> q;
-  {
-    std::lock_guard guard(g_queue_lock);
-    q = state->queue;
+WarpOutcome GuardedWarp(runtime::Host* host, ID3D12CommandQueue* queue, const runtime::Inputs& in) {
+  unsigned long code = 0;
+  __try {
+    return InvokeWarp(host, queue, in);
+  } __except (code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+    g_faulted.store(true, std::memory_order_release);
+    host->Crashed(code);
+    return WarpOutcome::Fault;
   }
-  return state->host.Shutdown(q.Get());
+}
+
+bool ReleaseHost(Control& c, bool shutdown) noexcept {
+  try {
+    if (g_faulted.load() || g_process_terminating.load()) return false;
+    if (c.device && FAILED(c.device->GetDeviceRemovedReason())) return false;
+    if (!c.host) return true;
+    const auto result = shutdown ? c.host->Shutdown(c.queue.Get()) : c.host->Release(c.queue.Get());
+    if (result != runtime::WaitResult::kCompleted || g_faulted.load() || g_process_terminating.load()) return false;
+    if (shutdown) delete std::exchange(c.host, nullptr);
+    return true;
+  } catch (...) { return false; }
+}
+
+bool GuardedRelease(Control& c, bool shutdown) {
+  __try { return ReleaseHost(c, shutdown); }
+  __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+void Retire() {
+  if (g_slot.Retire()) SetEvent(g_control->wake);
+}
+
+bool Prepare(Control& c) noexcept {
+  try {
+    ComPtr<ID3D12Device> device = c.device;
+    if (g_slot.cancel.load() || g_callbacks.Closed()) return false;
+    c.timing.stage = "host";
+    c.host = new runtime::Host;
+    const bool prepared = c.host->PrepareOnDevice(device.Get(), g_config.runtime_path, GetSelfDirectory(),
+                                                 GetExeDirectory(), g_slot.cancel, c.timing);
+    if (g_faulted.load() || g_process_terminating.load()) return false;
+    if (FAILED(device->GetDeviceRemovedReason())) {
+      c.timing.stage = "device_removed";
+      TripFault("device removed during preparation");
+      return false;
+    }
+    return prepared;
+  } catch (...) {
+    c.timing.stage = "exception";
+    return false;
+  }
+}
+
+DWORD WINAPI WarmupWorker(void* arg) {
+  t_background = true;
+  Control& c = *static_cast<Control*>(arg);
+  c.timing.entered = ClockMs();
+  c.timing.thread = GetCurrentThreadId();
+  if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL))
+    log::Warn("FrameWarp: unable to lower warmup priority");
+  bool ok = false;
+  __try {
+    ok = Prepare(c);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    c.timing.stage = "seh";
+    TripFault("warmup SEH");
+  }
+  c.timing.finished = ClockMs();
+  if (g_callbacks.Closed() || g_process_terminating.load() || g_faulted.load()) return 0;
+  g_slot.Publish(ok);
+  return 0;
+}
+
+void Report(Control& c, WarmupState state) {
+  if (c.reported || g_process_terminating.load()) return;
+  c.reported = true;
+  const auto& t = c.timing;
+  const char* result = g_faulted.load() ? "fault" : state == WarmupState::kReady ? "ready" :
+                       state == WarmupState::kFailed ? "failed" : "cancelled";
+  const auto ms = [](double value, char* buffer) -> const char* {
+    if (value < 0) return "NA";
+    std::snprintf(buffer, 32, "%.3f", value);
+    return buffer;
+  };
+  char a[32], b[32], d[32], e[32];
+  log::Printf(log::Level::kInfo,
+              "FrameWarp: warmup epoch=%llu result=%s stage=%s tid=%lu dispatch_ms=%s "
+              "locate_ms=%s start_ms=%s pso_ms=%s total_ms=%.3f pso_mask=0x%02X",
+              c.epoch, result, t.stage, t.thread, ms(t.entered ? t.entered - t.dispatched : -1, a),
+              ms(t.locate_ms, b), ms(t.start_ms, d), ms(t.pso_ms, e),
+              (t.finished ? t.finished : ClockMs()) - t.dispatched, unsigned(t.pso_mask));
+}
+
+void Quarantine(const char* reason) {
+  TripFault(reason);
+  g_slot.state.store(WarmupState::kFaulted, std::memory_order_release);
+}
+
+DWORD Coordinate(Control& c) {
+  for (;;) {
+    if (g_process_terminating.load()) return 0;
+    const bool finish = c.finish.load(std::memory_order_acquire);
+    const auto state = g_slot.Read();
+    if (state == WarmupState::kQueued) {
+      if (!g_slot.Claim()) continue;
+      if (!g_slot.cancel.load()) {
+        HANDLE worker = CreateThread(nullptr, 0, WarmupWorker, &c, 0, nullptr);
+        if (worker) {
+          if (WaitForSingleObject(worker, INFINITE) != WAIT_OBJECT_0) {
+            Quarantine("could not join warmup worker");
+            return 1;
+          }
+          CloseHandle(worker);
+        } else {
+          c.timing.stage = "create_thread";
+          c.timing.finished = ClockMs();
+          g_slot.Publish(false);
+        }
+      }
+      const auto result = g_slot.Read();
+      Report(c, result);
+      if (g_faulted.load()) {
+        Quarantine("warmup fault");
+        return 1;
+      }
+      // kFailed keeps its identity until retirement. Never touch a published Ready Host.
+      if (result == WarmupState::kFailed) {
+        input::RequestStop();
+        if (!GuardedRelease(c, true)) {
+          Quarantine("failed warmup cleanup");
+          return 1;
+        }
+      }
+      continue;
+    }
+    if (state == WarmupState::kRetiring || (finish && state == WarmupState::kIdle)) {
+      if (state == WarmupState::kRetiring) Report(c, state);
+      if (!GuardedRelease(c, true)) {
+        Quarantine("runtime retirement failed");
+        return 1;
+      }
+      c.queue.Reset();
+      c.identity.Reset();
+      c.device.Reset();
+      g_slot.state.store(finish ? WarmupState::kStopped : WarmupState::kIdle, std::memory_order_release);
+      if (finish) return 0;
+      continue;
+    }
+    if (state == WarmupState::kFaulted || state == WarmupState::kStopped) return 0;
+    if (WaitForSingleObject(c.wake, INFINITE) != WAIT_OBJECT_0) {
+      Quarantine("coordinator wait failed");
+      return 1;
+    }
+  }
+}
+
+DWORD WINAPI Coordinator(void* arg) {
+  t_background = true;
+  __try { return Coordinate(*static_cast<Control*>(arg)); }
+  __except (EXCEPTION_EXECUTE_HANDLER) {
+    Quarantine("coordinator exception");
+    return 1;
+  }
+}
+
+DWORD WINAPI Maintenance(void* arg) {
+  t_background = true;
+  auto& c = *static_cast<Control*>(arg);
+  while (!g_process_terminating.load()) {
+    const bool done = c.stop_service.load(std::memory_order_acquire);
+    log::Drain();
+    if (done) break;
+    if (c.scan.exchange(false) && !g_callbacks.Closed()) PollExternalHooks();
+    if (WaitForSingleObject(c.service_event, 50) == WAIT_FAILED) return 1;
+  }
+  return 0;
+}
+
+bool Join(HANDLE& thread, HANDLE& event) {
+  if (thread && WaitForSingleObject(thread, INFINITE) != WAIT_OBJECT_0) return false;
+  if (thread) CloseHandle(std::exchange(thread, nullptr));
+  if (event) CloseHandle(std::exchange(event, nullptr));
+  return true;
+}
+
+void Cleanup() {
+  if (!g_cleanup_requested.load() || !g_cleanup_safe.load() || g_process_terminating.load()) return;
+  std::call_once(g_cleanup_once, [] {
+    if (auto* state = g_state.exchange(nullptr, std::memory_order_acq_rel); state && !g_faulted.load()) {
+      // Unknown faults may have stranded a driver or Host lock. Do not query
+      // any device or release the corresponding objects in that case.
+      try {
+        RetainCopies(*state);
+        delete state;
+      } catch (...) {
+        log::Warn("FrameWarp: keeping remaining game-list copies until process exit");
+      }
+    }
+    g_generated.clear();
+    log::Shutdown();
+  });
+}
+
+DWORD WINAPI FinishStop(void*) {
+  t_stopping = true;
+  g_callbacks.Drain();
+  if (auto* c = g_control) {
+    Retire();
+    c->finish.store(true, std::memory_order_release);
+    if (c->wake) SetEvent(c->wake);
+    if (!Join(c->coordinator, c->wake)) {
+      g_cleanup_safe.store(false);
+      TripFault("coordinator join failed");
+    }
+    if (!input::Stop()) {
+      g_cleanup_safe.store(false);
+      TripFault("input join failed");
+    }
+    c->stop_service.store(true, std::memory_order_release);
+    if (c->service_event) SetEvent(c->service_event);
+    if (!Join(c->maintenance, c->service_event)) {
+      g_cleanup_safe.store(false);
+      TripFault("maintenance join failed");
+    }
+  }
+  if (g_cleanup_safe.load() && !g_process_terminating.load()) CloseTraceSafe();
+  g_stop.store(StopPhase::Done, std::memory_order_release);
+  g_stop.notify_all();
+  Cleanup();
+  t_stopping = false;
+  return 0;
+}
+
+void Stop(bool cleanup) {
+  if (cleanup) g_cleanup_requested.store(true);
+  g_callbacks.Close();
+  input::CloseTakeover();
+  g_enabled.store(false, std::memory_order_release);
+  g_slot.cancel.store(true, std::memory_order_release);
+  const bool nested = t_callback_depth || t_background || t_stopping;
+  if (nested) g_faulted.store(true, std::memory_order_release);
+  for (;;) {
+    auto expected = StopPhase::Open;
+    if (!g_stop.compare_exchange_strong(expected, StopPhase::Draining, std::memory_order_acq_rel)) {
+      if (nested) return;
+      if (expected == StopPhase::Done) { Cleanup(); return; }
+      g_stop.wait(StopPhase::Draining, std::memory_order_acquire);
+      continue;
+    }
+    if (!nested) {
+      FinishStop(nullptr);
+      return;
+    }
+    // Never drain the caller's own lease or join the thread we are running on.
+    if (QueueUserWorkItem(FinishStop, nullptr, WT_EXECUTELONGFUNCTION)) return;
+    if (HANDLE thread = CreateThread(nullptr, 0, FinishStop, nullptr, 0, nullptr)) {
+      CloseHandle(thread);
+      return;
+    }
+    g_stop.store(StopPhase::Open, std::memory_order_release);
+    g_stop.notify_all();
+    return;
+  }
 }
 
 HWND ResolveSwapChainHwnd(IDXGISwapChain* swapchain, HWND provided) {
@@ -581,6 +879,7 @@ void InitCore(HMODULE self_module) {
     g_generated_mouse.store(g_config.generated_mouse_only, std::memory_order_relaxed);
     g_background.store(g_config.background, std::memory_order_relaxed);
 
+    g_retained = new RetainedCopies;
     g_state.store(new CoreState(), std::memory_order_release);
     g_enabled.store(g_config.enabled, std::memory_order_release);
 
@@ -597,64 +896,31 @@ void InitCore(HMODULE self_module) {
   });
 }
 
+bool StartObservers() {
+  auto* c = g_control = new (std::nothrow) Control;
+  if (c) {
+    c->wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    c->service_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (c->wake && c->service_event && input::Prepare(g_self_module)) {
+      c->maintenance = CreateThread(nullptr, 0, Maintenance, c, 0, nullptr);
+      if (c->maintenance) c->coordinator = CreateThread(nullptr, 0, Coordinator, c, 0, nullptr);
+      if (c->coordinator) return true;
+    }
+  }
+  log::Error("FrameWarp: background service initialization failed, forwarding only");
+  Stop(false);
+  return false;
+}
+
 void ShutdownCore(bool process_terminating) {
-  g_enabled.store(false, std::memory_order_release);
   if (process_terminating) {
-    // Process is terminating (under Loader Lock): set atomic stop flags only and return immediately.
-    // Never acquire mutexes, never call fflush/fclose or fw::log::Shutdown(), and intentionally
-    // do not delete heap-allocated CoreState so COM Release() never runs in atexit/DllMain.
     g_process_terminating.store(true, std::memory_order_release);
+    g_enabled.store(false, std::memory_order_release);
     g_faulted.store(true, std::memory_order_release);
+    g_slot.cancel.store(true, std::memory_order_release);
     return;
   }
-  CloseTraceSafe();
-  input::GiveBack("core shutdown");
-  CoreState* state = g_state.load(std::memory_order_acquire);
-  bool can_delete = true;
-  if (state != nullptr) {
-    const runtime::WaitResult wr = ShutDownRuntime(state);
-    if (wr != runtime::WaitResult::kCompleted) {
-      // GPU work may still be in flight or device removed: keep state alive to prevent UAF/TDR.
-      g_faulted.store(true, std::memory_order_release);
-      can_delete = false;
-    } else {
-      {
-        std::lock_guard guard(g_queue_lock);
-        state->queue.Reset();
-      }
-      {
-        std::lock_guard guard(g_lock);
-        for (auto& kind : state->copies)
-          for (Copy& copy : kind) copy = Copy{};
-        state->retired.clear();
-        state->depth_staging.Reset();
-      }
-    }
-  }
-  {
-    std::lock_guard guard(g_generated_lock);
-    g_generated.clear();
-    g_real_tick = 0;
-    g_real_frame = 0;
-    g_real_matched = false;
-    g_batch_start_us = 0;
-    g_batch_came_us = 0;
-    g_batch_frame = 0;
-    g_batch_count = 0;
-  }
-  if (can_delete && state != nullptr) {
-    CoreState* owned = g_state.exchange(nullptr, std::memory_order_acq_rel);
-    if (owned != nullptr) {
-      {
-        std::lock_guard guard(g_lock);
-      }
-      {
-        std::lock_guard guard(g_queue_lock);
-      }
-      delete owned;
-    }
-  }
-  fw::log::Shutdown();
+  Stop(true);
 }
 
 const FrameWarpConfig& Config() { return g_config; }
@@ -662,9 +928,11 @@ const FrameWarpConfig& Config() { return g_config; }
 bool IsEnabled() { return g_enabled.load(std::memory_order_acquire); }
 
 void OnConstants(const sl::Constants& values, uint32_t id) {
+  CallbackLease lease;
+  if (!lease || t_background) return;
   if (g_faulted.load(std::memory_order_acquire) || !IsEnabled()) return;
   const uint64_t gen = g_generation.load(std::memory_order_acquire);
-  g_constants_called.store(true, std::memory_order_relaxed);
+  input::Start();
   const math::Axes camera{math::FromFloats(&values.cameraRight.x), math::FromFloats(&values.cameraUp.x),
                           math::FromFloats(&values.cameraFwd.x)};
   if (!math::Sound(camera)) return;
@@ -767,6 +1035,8 @@ void OnConstants(const sl::Constants& values, uint32_t id) {
 }
 
 void OnTags(const sl::ResourceTag* tags, uint32_t count, sl::CommandBuffer* cmd_buffer, int64_t frame) {
+  CallbackLease lease;
+  if (!lease || t_background) return;
   if (g_faulted.load(std::memory_order_acquire) || !IsEnabled() || tags == nullptr || cmd_buffer == nullptr) return;
   CoreState* state = g_state.load(std::memory_order_acquire);
   if (state == nullptr) return;
@@ -777,15 +1047,21 @@ void OnTags(const sl::ResourceTag* tags, uint32_t count, sl::CommandBuffer* cmd_
       if (tags[i].type == sl::kBufferTypeMotionVectors) g_mv_other_list.fetch_add(1, std::memory_order_relaxed);
     return;
   }
+  ComPtr<IUnknown> device, previous;
+  if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))) || !device) return;
   std::lock_guard guard(g_lock);
   if (gen != g_generation.load(std::memory_order_acquire)) return;
+  const auto epoch = g_copy_epoch.load(std::memory_order_acquire);
+  auto* expected = g_tag_device.load(std::memory_order_acquire);
+  if (expected && device.Get() != expected) return;
+  if (state->copy_epoch != epoch || state->copy_device.Get() != device.Get()) {
+    RetainCopies(*state);
+    previous = std::move(state->copy_device);  // last Release outside g_lock
+    state->copy_device = device;
+    state->copy_epoch = epoch;
+  }
   const uint64_t now = GetTickCount64();
   const uint32_t id = frame >= 0 ? static_cast<uint32_t>(frame) : g_latest;
-  for (size_t i = 0; i < state->retired.size();)
-    if (now >= state->retired[i].retire_after)
-      state->retired.erase(state->retired.begin() + static_cast<std::ptrdiff_t>(i));
-    else
-      ++i;
   for (uint32_t i = 0; i < count && i < 64; ++i) {
     const sl::ResourceTag& tag = tags[i];
     const int kind = tag.type == sl::kBufferTypeDepth            ? kDepth
@@ -807,6 +1083,8 @@ void OnTags(const sl::ResourceTag* tags, uint32_t count, sl::CommandBuffer* cmd_
       if (c.tick < slot->tick) slot = &c;
     }
     auto* source = static_cast<ID3D12Resource*>(tag.resource->native);
+    ComPtr<IUnknown> source_device;
+    if (FAILED(source->GetDevice(IID_PPV_ARGS(&source_device))) || source_device.Get() != device.Get()) continue;
     if (!CopyInto(state, *slot, source, static_cast<D3D12_RESOURCE_STATES>(tag.resource->state),
                   static_cast<Kind>(kind), list)) {
       slot->tick = 0;
@@ -825,25 +1103,20 @@ void OnTags(const sl::ResourceTag* tags, uint32_t count, sl::CommandBuffer* cmd_
 }
 
 void OnPresentMarker(uint32_t frame) {
+  CallbackLease lease;
+  if (!lease || t_background) return;
   if (g_faulted.load(std::memory_order_acquire) || !IsEnabled()) return;
   g_present_frame.store(frame, std::memory_order_relaxed);
   g_present_tick.store(GetTickCount64(), std::memory_order_release);
 }
 
-void OnSlShutdown() {
-  if (g_faulted.load(std::memory_order_acquire)) return;
-  CoreState* state = g_state.load(std::memory_order_acquire);
-  if (state == nullptr) return;
-  const runtime::WaitResult wr = ShutDownRuntime(state);
-  if (wr != runtime::WaitResult::kCompleted) {
-    TripFault("Streamline shutdown GPU wait failed");
-  } else {
-    input::GiveBack("Streamline shutdown");
-  }
-}
+void OnSlShutdown() { Stop(false); }
 
 void OnFrameGeneration(ID3D12GraphicsCommandList*, NVSDK_NGX_Parameter* params) {
+  CallbackLease lease;
+  if (!lease || t_background) return;
   if (g_faulted.load(std::memory_order_acquire) || !IsEnabled() || params == nullptr) return;
+  const auto generation = g_generation.load(std::memory_order_acquire);
   unsigned index = 0, count = 0;
   const bool got_index = params->Get("DLSSG.MultiFrameIndex", &index) == NVSDK_NGX_Result_Success;
   const bool got_count = params->Get("DLSSG.MultiFrameCount", &count) == NVSDK_NGX_Result_Success;
@@ -895,48 +1168,137 @@ void OnFrameGeneration(ID3D12GraphicsCommandList*, NVSDK_NGX_Parameter* params) 
                                 "frame.");
   }
   std::lock_guard guard(g_generated_lock);
+  if (generation != g_generation.load(std::memory_order_acquire)) return;
+  ClearInvalidBatch();
   if (g_generated.size() >= 8) g_generated.pop_front();
   g_generated.push_back({index, count, GetTickCount64(), frame, matched});
 }
 
+namespace {
+thread_local unsigned t_dxgi_depth = 0;
+thread_local bool t_retire = false;
+
+void ResetFrameHistory() {
+  g_generation.fetch_add(1, std::memory_order_acq_rel);
+  g_present_tick.store(0, std::memory_order_release);
+  g_invalid_batch.store(true, std::memory_order_release);
+  g_outcomes = g_pause_until = 0;
+  g_last_present_us = g_batch_start_us = g_batch_came_us = g_memory_us = 0;
+  g_batch_frame = g_batch_count = g_speed_frame = 0;
+  g_interval_us = g_real_interval_us = g_speed = 0;
+  g_last_warped = false;
+}
+
+void InvalidateDevice() {
+  g_tag_device.store(nullptr, std::memory_order_release);
+  g_copy_epoch.fetch_add(1, std::memory_order_acq_rel);
+  ResetFrameHistory();
+  t_retire = true;
+}
+
+// The DXGI mutex is recursive. A nested destruction invalidates the frame now,
+// but only the outermost scope can hand the Host to the coordinator.
+struct DxgiScope {
+  DxgiScope() { ++t_dxgi_depth; }
+  ~DxgiScope() {
+    if (--t_dxgi_depth == 0 && std::exchange(t_retire, false)) Retire();
+  }
+};
+
+bool BindDevice(Control& c, ID3D12CommandQueue* queue, bool& dispatched) {
+  const auto state = g_slot.Read();
+  if (state == WarmupState::kRetiring || state == WarmupState::kStopped || state == WarmupState::kFaulted)
+    return false;
+  if (queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
+  ComPtr<ID3D12Device> device;
+  ComPtr<IUnknown> identity;
+  if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device))) || !device || FAILED(device.As(&identity)) ||
+      !identity || t_retire) return false;
+  if (state == WarmupState::kIdle) {
+    c.timing = {};
+    c.timing.dispatched = ClockMs();
+    c.reported = false;
+    c.device = std::move(device);
+    c.identity = std::move(identity);
+    g_slot.cancel.store(false, std::memory_order_release);
+    if (g_callbacks.Closed() || g_faulted.load() || g_process_terminating.load()) {
+      g_slot.cancel.store(true, std::memory_order_release);
+      return false;  // Final stop owns the partially filled idle slot.
+    }
+    ++c.epoch;
+    g_tag_device.store(c.identity.Get(), std::memory_order_release);
+    g_slot.state.store(WarmupState::kQueued, std::memory_order_release);
+    SetEvent(c.wake);
+    dispatched = true;
+    return false;
+  }
+  if (identity.Get() != c.identity.Get() || (c.queue && c.queue.Get() != queue)) {
+    InvalidateDevice();
+    return false;
+  }
+  return state == WarmupState::kReady;
+}
+
+// Measured after all per-frame objects are gone. Only dispatch and first
+// successful submission are logged by default.
+struct PresentTimer {
+  double begin = ClockMs(), dispatch = 0;
+  uint64_t epoch = 0;
+  const char* event = nullptr;
+  ~PresentTimer() {
+    if (event) {
+      const double elapsed = ClockMs() - begin;
+      log::Defer([elapsed, cost = dispatch, id = epoch, what = event, tid = GetCurrentThreadId()] {
+        if (cost > 0)
+          log::Printf(log::Level::kInfo, "FrameWarp: %s epoch=%llu tid=%lu dispatch_cpu_ms=%.3f on_present_ms=%.3f",
+                      what, id, tid, cost, elapsed);
+        else
+          log::Printf(log::Level::kInfo, "FrameWarp: %s epoch=%llu tid=%lu on_present_ms=%.3f", what, id, tid, elapsed);
+      });
+      t_time_forward = true;
+    }
+  }
+};
+}  // namespace
+
 void OnPresent(ID3D12CommandQueue* queue, IDXGISwapChain* swapchain, HWND hwnd) {
+  CallbackLease lease;
+  if (!lease || t_background) return;
   if (g_faulted.load(std::memory_order_acquire) || !IsEnabled() || queue == nullptr || swapchain == nullptr) return;
   CoreState* state = g_state.load(std::memory_order_acquire);
   if (state == nullptr) return;
-  const uint64_t gen = g_generation.load(std::memory_order_acquire);
-
-  // Periodic health check / delayed hook installation for Streamline & NGX (~250ms cadence)
-  {
-    const uint64_t now = GetTickCount64();
-    uint64_t last = g_last_hook_poll.load(std::memory_order_relaxed);
-    if (now - last >= 250 && g_last_hook_poll.compare_exchange_strong(last, now)) {
-      PollExternalHooks();
-    }
+  if (t_dxgi_depth || !g_control) return;
+  PresentTimer timer;
+  DxgiScope scope;
+  auto& control = *g_control;
+  bool dispatched = false;
+  const bool ready = BindDevice(control, queue, dispatched);
+  if (dispatched) {
+    timer.dispatch = ClockMs() - timer.begin;
+    timer.event = "dispatch";
+    timer.epoch = control.epoch;
   }
+  const uint64_t gen = g_generation.load(std::memory_order_acquire);
+  const uint64_t poll = GetTickCount64();
+  uint64_t last = g_last_hook_poll.load(std::memory_order_relaxed);
+  if (poll - last >= 250 && g_last_hook_poll.compare_exchange_strong(last, poll) &&
+      !control.scan.exchange(true)) SetEvent(control.service_event);
 
   auto& c = g_counters;
   c.presents.fetch_add(1, std::memory_order_relaxed);
-  LogNow(state);
-
   const HWND window = ResolveSwapChainHwnd(swapchain, hwnd);
   if (window != nullptr) input::SetWindow(window);
-
-  LocateRuntimeOnce(state);
-  if (state->host.unavailable()) {
-    input::GiveBack("runtime unavailable");
-    return;
-  }
-
-  if (g_constants_called.load(std::memory_order_relaxed)) {
-    static std::once_flag started;
-    std::call_once(started, [] { input::Start(g_self_module); });
-  }
 
   // Match generated vs real frame (real_due protects the real frame after the last generated frame of a batch,
   // even when the last generated frame's ClipToPrevClip did not match, so B1 of the next batch never steals it).
   Generated generated{};
   {
-    std::lock_guard guard(g_generated_lock);
+    std::unique_lock guard(g_generated_lock, std::try_to_lock);
+    if (!guard) {
+      g_invalid_batch.store(true, std::memory_order_release);
+      return;
+    }
+    ClearInvalidBatch();
     const uint64_t now = GetTickCount64();
     while (!g_generated.empty() && now - g_generated.front().tick > 100) g_generated.pop_front();
     const bool real_due = g_real_tick != 0 && now - g_real_tick < 100;
@@ -962,6 +1324,12 @@ void OnPresent(ID3D12CommandQueue* queue, IDXGISwapChain* swapchain, HWND hwnd) 
   }
   if (generated.count != 0) c.generated.fetch_add(1, std::memory_order_relaxed);
 
+  if (!ready || t_retire || g_callbacks.Closed() || g_faulted.load() ||
+      g_slot.Read() != WarmupState::kReady) return;
+  auto& host = *control.host;
+  LogNow(host);
+  if (host.unavailable()) return;
+
   // Foreground focus check
   const HWND front = GetForegroundWindow();
   if (front == nullptr || window == nullptr || GetAncestor(front, GA_ROOT) != GetAncestor(window, GA_ROOT)) {
@@ -981,7 +1349,7 @@ void OnPresent(ID3D12CommandQueue* queue, IDXGISwapChain* swapchain, HWND hwnd) 
     return;
   }
 
-  // Burst presentation timing smoothing (guarded with g_generated_lock so OnDestroySwapchain resets safely)
+  // Timing history is owned by serialized DXGI callbacks.
   const uint64_t now_us = record.present_us;
   if (g_last_present_us != 0) {
     const double gap = double(now_us - g_last_present_us);
@@ -991,7 +1359,6 @@ void OnPresent(ID3D12CommandQueue* queue, IDXGISwapChain* swapchain, HWND hwnd) 
   g_last_present_us = now_us;
   uint64_t sample_us = now_us;
   if (generated.matched) {
-    std::lock_guard guard(g_generated_lock);
     if (generated.frame != g_batch_frame || g_batch_start_us == 0) {
       const bool next = g_batch_start_us != 0 && generated.frame == g_batch_frame + 1;
       if (next) {
@@ -1052,6 +1419,8 @@ void OnPresent(ID3D12CommandQueue* queue, IDXGISwapChain* swapchain, HWND hwnd) 
     Microsoft::WRL::ComPtr<ID3D12Resource> older_depth;
   } refs;
   runtime::Inputs in;
+  in.frame_generation = &g_generation;
+  in.generation = gen;
   {
     std::lock_guard guard(g_lock);
     if (gen != g_generation.load(std::memory_order_acquire)) return;
@@ -1387,86 +1756,52 @@ void OnPresent(ID3D12CommandQueue* queue, IDXGISwapChain* swapchain, HWND hwnd) 
     }
   }
 
-  {
-    std::lock_guard guard(g_queue_lock);
-    if (state->queue.Get() != queue) state->queue = queue;
-  }
-
-  if (g_faulted.load(std::memory_order_acquire) || gen != g_generation.load(std::memory_order_acquire)) {
-    backbuffer.Reset();
-    return;
-  }
-
-  const int warped = GuardedWarp(state, queue, in);
-  // Release backbuffer immediately so ResizeBuffers is never blocked; `refs` releases upon return.
+  if (t_retire || g_callbacks.Closed() || g_faulted.load(std::memory_order_acquire) ||
+      gen != g_generation.load(std::memory_order_acquire) || g_slot.Read() != WarmupState::kReady) return;
+  if (!control.queue) control.queue = queue;
+  const auto warped = GuardedWarp(&host, queue, in);
   backbuffer.Reset();
 
-  if (warped > 0) {
+  record.outcome = Classify(warped);
+  if (warped == WarpOutcome::Submitted) {
     c.warped.fetch_add(1, std::memory_order_relaxed);
-    record.outcome = Outcome::kWarped;
+    if (host.warps() == 1) {
+      timer.event = "first_submit";
+      timer.epoch = control.epoch;
+    }
+  } else if (warped == WarpOutcome::WaitingForHud) {
+    record.why = "waiting for first HUD";
   } else {
     c.refused.fetch_add(1, std::memory_order_relaxed);
-    record.outcome = Outcome::kFailed;
-    record.why = warped < 0 ? "SEH fault inside runtime" : "the runtime's host refused it (busy, or no HUD to keep)";
-    if (warped < 0 || state->host.faulted()) {
+    record.why = warped == WarpOutcome::Fault ? "runtime fault" : "runtime refused";
+    if (warped == WarpOutcome::Fault) {
       TripFault("runtime fault");
-    } else if (state->host.unavailable()) {
-      input::GiveBack("runtime unavailable");
+      t_retire = true;
+    } else if (host.unavailable()) {
+      input::RequestStop();
     }
   }
 }
 
 void OnDestroySwapchain(IDXGISwapChain*, bool resize) {
-  g_generation.fetch_add(1, std::memory_order_acq_rel);
-  g_present_tick.store(0, std::memory_order_release);
-  {
-    std::lock_guard guard(g_generated_lock);
-    g_generated.clear();
-    g_real_tick = 0;
-    g_real_frame = 0;
-    g_real_matched = false;
-    g_batch_start_us = 0;
-    g_batch_came_us = 0;
-    g_batch_frame = 0;
-    g_batch_count = 0;
+  CallbackLease lease;
+  if (!lease || t_background || !g_control) return;
+  DxgiScope scope;
+  if (!resize || t_dxgi_depth > 1) {
+    InvalidateDevice();
+    return;
   }
-
-  CoreState* state = g_state.load(std::memory_order_acquire);
-  bool release_completed = true;
-  if (state != nullptr) {
-    Microsoft::WRL::ComPtr<ID3D12CommandQueue> q;
-    {
-      std::lock_guard guard(g_queue_lock);
-      q = state->queue;
-    }
-    if (!g_faulted.load(std::memory_order_acquire)) {
-      const runtime::WaitResult wr = state->host.Release(q.Get());
-      if (wr != runtime::WaitResult::kCompleted) {
-        release_completed = false;
-        TripFault("swapchain teardown GPU wait failed");
-      }
-    } else {
-      release_completed = false;
-    }
+  ResetFrameHistory();
+  if (g_faulted.load() || g_slot.Read() != WarmupState::kReady) return;
+  auto& control = *g_control;
+  if (!control.queue) return;  // No Warp attempted since the last resize.
+  if (!GuardedRelease(control, false)) {
+    TripFault("resize GPU wait failed");
+    t_retire = true;
+    return;
   }
-  if (resize || state == nullptr) return;
-  if (release_completed) {
-    std::lock_guard guard(g_queue_lock);
-    state->queue.Reset();
-  }
-  std::lock_guard guard(g_lock);
-  const uint64_t retire_after = GetTickCount64() + 10000;
-  for (auto& kind : state->copies) {
-    for (Copy& copy : kind) {
-      if (copy.resource) {
-        state->retired.push_back({std::move(copy.resource), retire_after});
-      }
-      copy = Copy{};
-    }
-  }
-  if (state->depth_staging) {
-    state->retired.push_back({std::move(state->depth_staging), retire_after});
-  }
+  // ResizeBuffers1 may supply a new DIRECT queue. The previous one is idle.
+  control.queue.Reset();
 }
 
 }  // namespace fw

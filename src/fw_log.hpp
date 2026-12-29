@@ -2,6 +2,9 @@
 #pragma once
 
 #include <filesystem>
+#include <type_traits>
+#include <new>
+#include <cstddef>
 #include <string>
 
 namespace fw::log {
@@ -18,6 +21,20 @@ void Configure(Level level, const std::filesystem::path& file_path);
 void Shutdown();
 void Write(Level level, const char* text);
 void Printf(Level level, const char* fmt, ...);
+
+// Bounded diagnostics. Captures must own their values or refer to static strings.
+using Job = void(*)(void*);
+void* TryReserve(Job job) noexcept;
+void Commit() noexcept;
+void Drain();
+template<class F>
+void Defer(F fn) noexcept {
+  static_assert(std::is_trivially_copyable_v<F> && sizeof(F) <= 1152 && alignof(F) <= alignof(std::max_align_t));
+  if (void* slot = TryReserve([](void* data) { (*static_cast<F*>(data))(); })) {
+    new (slot) F(fn);
+    Commit();
+  }
+}
 
 inline void Error(const char* text) { Write(Level::kError, text); }
 inline void Warn(const char* text) { Write(Level::kWarn, text); }

@@ -2,7 +2,6 @@
 #include "dxgi_hooks.hpp"
 
 #include <atomic>
-#include <cstdio>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -60,6 +59,22 @@ struct Method<Handler, R (*)(Fn, Args...)> {
 
 std::mutex g_install_mutex;
 
+// Both Batch callers hold g_install_mutex. Share the keys across all handlers
+// and stop logging when full rather than evicting and repeating old messages.
+void LogSkipOnce(size_t slot, void* target, const char* reason) {
+  struct Key {
+    size_t slot;
+    void* target;
+  };
+  static Key seen[128]{};
+  static size_t count = 0;
+  if (count == std::size(seen)) return;
+  for (size_t i = 0; i < count; ++i)
+    if (seen[i].slot == slot && seen[i].target == target) return;
+  seen[count++] = {slot, target};
+  log::Printf(log::Level::kDebug, "DXGI: skipping slot %zu at %p (%s)", slot, target, reason);
+}
+
 class Batch {
  public:
   explicit Batch(IUnknown* object) : table_(*reinterpret_cast<void***>(object)) {}
@@ -69,9 +84,7 @@ class Batch {
     using M = Method<Handler>;
     void* target = table_[slot];
     const auto skip = [&](const char* reason, bool already_bound = false) {
-      char message[192]{};
-      std::snprintf(message, sizeof(message), "DXGI: skipping slot %zu at %p (%s)", slot, target, reason);
-      log::Warn(message);
+      LogSkipOnce(slot, target, reason);
       return already_bound;
     };
     if (!InSystemDxgi(target)) return skip("outside System32 DXGI");
@@ -203,7 +216,7 @@ bool Eligible(const DXGI_SWAP_CHAIN_DESC& desc) {
 
 using ReleaseFn = ULONG (STDMETHODCALLTYPE*)(IDXGISwapChain*);
 ULONG Release(ReleaseFn real, IDXGISwapChain* chain) {
-  if (g_process_terminating.load(std::memory_order_acquire)) return real(chain);
+  if (t_background || g_process_terminating.load(std::memory_order_acquire)) return real(chain);
   Record record;
   proxy::Observe([&] { record = Chains().Find(chain); });
   const ULONG count = real(chain);
@@ -236,7 +249,7 @@ struct ScopeFlag {
 
 template <class Forward>
 HRESULT PresentImpl(IDXGISwapChain* chain, UINT flags, const DXGI_PRESENT_PARAMETERS* params, Forward forward) {
-  if (t_in_present || g_process_terminating.load(std::memory_order_acquire)) return forward();
+  if (t_background || t_in_present || g_process_terminating.load(std::memory_order_acquire)) return forward();
   ScopeFlag guard(t_in_present);
   const bool partial = params && (params->DirtyRectsCount || params->pScrollRect || params->pScrollOffset);
   if (!(flags & (DXGI_PRESENT_TEST | DXGI_PRESENT_DO_NOT_WAIT | DXGI_PRESENT_RESTART)) && !partial) {
@@ -248,7 +261,15 @@ HRESULT PresentImpl(IDXGISwapChain* chain, UINT flags, const DXGI_PRESENT_PARAME
       }
     });
   }
-  return forward();
+  if (!std::exchange(t_time_forward, false)) return forward();
+  const double begin = ClockMs();
+  const HRESULT result = forward();
+  const DWORD saved = GetLastError();
+  log::Defer([elapsed = ClockMs() - begin, tid = GetCurrentThreadId()] {
+    log::Printf(log::Level::kInfo, "FrameWarp: tid=%lu native_present_ms=%.3f", tid, elapsed);
+  });
+  SetLastError(saved);
+  return result;
 }
 
 using PresentFn = HRESULT (STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
@@ -286,7 +307,7 @@ struct ResizeGuard {
 
 template <class Forward>
 HRESULT ResizeImpl(IDXGISwapChain* chain, const UINT* masks, IUnknown* const* queues, Forward forward) {
-  if (t_in_resize || g_process_terminating.load(std::memory_order_acquire)) return forward();
+  if (t_background || t_in_resize || g_process_terminating.load(std::memory_order_acquire)) return forward();
   ScopeFlag guard(t_in_resize);
   Record ctx;
   std::optional<ResizeGuard> resizing;
@@ -362,7 +383,7 @@ void TrackSwapChain(IUnknown* device, IDXGISwapChain* chain, HWND hwnd) {
 
 template <class Chain>
 HRESULT AfterCreate(HRESULT hr, IUnknown* device, Chain** out, HWND hwnd = nullptr) {
-  if (SUCCEEDED(hr) && out && *out && !g_process_terminating.load(std::memory_order_acquire)) {
+  if (!t_background && SUCCEEDED(hr) && out && *out && !g_process_terminating.load(std::memory_order_acquire)) {
     proxy::Observe([] { TryAttachStreamlineAndNgx(); });
     proxy::Observe([&] { TrackSwapChain(device, *out, hwnd); });
   }

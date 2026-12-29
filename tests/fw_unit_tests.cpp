@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: MIT
+// CTest runs Release builds too. Keep every assertion (and its expression) live.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
+#include <thread>
+#include <latch>
+#include "fw_lifecycle.hpp"
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -8,7 +15,103 @@
 #include "fw_config.hpp"
 #include "frame_warp_math.hpp"
 
+namespace {
+void TestOutcomes() {
+  using namespace fw;
+  using runtime::WarpOutcome;
+  uint64_t bits = 0x1f, until = 0;
+  for (int i = 0; i < 100; ++i) {
+    assert(!TrackOutcome(Outcome::kNone, 100 + i, bits, until));
+    assert(bits == 0x1f && !until);
+  }
+  for (int i = 0; i < 100; ++i) {
+    assert(!TrackOutcome(Classify(WarpOutcome::WaitingForHud), 200 + i, bits, until));
+    assert(bits == 0x1f && !until);
+  }
+  assert(!TrackOutcome(Classify(WarpOutcome::Submitted), 300, bits, until));
+  assert(bits == 0x3e && !until);
+  assert(TrackOutcome(Classify(WarpOutcome::Rejected), 301, bits, until));
+  assert(!bits && until == 1301);
+  assert(Classify(WarpOutcome::Fault) == Outcome::kFailed);
+  until = 0;
+  // The oldest failure counts at position 32, and expires at position 33.
+  for (int length : {32, 33}) {
+    bits = until = 0;
+    for (int i = 1; i < length; ++i)
+      assert(!TrackOutcome(i <= 5 ? Outcome::kFailed : Outcome::kWarped, i, bits, until));
+    assert(TrackOutcome(Outcome::kFailed, 900, bits, until) == (length == 32));
+    assert(until == (length == 32 ? 1900u : 0u));
+  }
+}
+
+void TestSlot() {
+  using namespace fw;
+  WarmupSlot slot;
+  using S = WarmupState;
+  assert(slot.Read() == S::kIdle && !slot.Claim());
+  slot.state.store(S::kQueued);
+  assert(slot.Retire() && !slot.Claim() && !slot.Retire());
+  // Arrange cancellation before publication and immediately after both
+  // publication outcomes. Never reuse the slot until the old worker exits.
+  for (bool success : {false, true}) {
+    for (bool cancel_first : {false, true}) {
+      slot.cancel.store(false);
+      slot.state.store(S::kQueued);
+      assert(slot.Claim() && !slot.Claim());
+      std::latch publish(1), published(1), leave(1);
+      std::thread worker([&] {
+        publish.wait();
+        assert(slot.Publish(success) == !cancel_first);
+        published.count_down();
+        leave.wait();
+      });
+      if (cancel_first) assert(slot.Retire());
+      publish.count_down();
+      published.wait();
+      if (!cancel_first) {
+        assert(slot.Read() == (success ? S::kReady : S::kFailed));
+        assert(slot.Retire());
+      }
+      assert(slot.Read() == S::kRetiring && !slot.Claim() && !slot.Retire());
+      leave.count_down();
+      worker.join();
+      assert(slot.Read() == S::kRetiring);
+      slot.state.store(S::kIdle);
+    }
+  }
+  for (S terminal : {S::kStopped, S::kFaulted}) {
+    slot.state.store(terminal);
+    assert(!slot.Retire() && !slot.Publish(true) && !slot.Claim() && slot.Read() == terminal);
+  }
+}
+
+void TestGate() {
+  fw::CallbackGate gate;
+  assert(gate.Enter() && gate.Enter());
+  std::latch closed(1);
+  std::atomic_bool drained{false};
+  std::thread stopper([&] {
+    gate.Close();
+    closed.count_down();
+    gate.Drain();
+    drained.store(true);
+  });
+  closed.wait();
+  assert(!gate.Enter() && !drained.load());
+  gate.Leave();
+  assert(!drained.load());
+  gate.Leave();
+  stopper.join();
+  assert(drained.load() && !gate.Enter());
+  gate.Close();
+  gate.Drain();
+}
+}  // namespace
+
 int main() {
+  TestOutcomes();
+  TestSlot();
+  TestGate();
   // 1. Test INI config parsing and clamping
   const auto temp_dir = std::filesystem::temp_directory_path() / L"fw_unit_test_ini";
   std::filesystem::create_directories(temp_dir);
@@ -65,6 +168,6 @@ int main() {
   const float angle = static_cast<float>(AngleBetween(id, turned));
   assert(std::fabs(angle - yaw) < 1e-4f);
 
-  std::printf("fw_unit_tests PASSED (INI + FrameWarp math)\n");
+  std::printf("fw_unit_tests PASSED (INI + FrameWarp math + warmup + leases + HUD outcomes)\n");
   return 0;
 }

@@ -32,6 +32,18 @@
 
 ---
 
+## 版本更新记录
+
+### v1.1.0（彻底消除进游戏 1~3 秒冻结卡顿）
+* **离线 `fxc.exe` 预编译全部 8 个 HLSL 计算着色器**：将原先在渲染主线程中同步执行、耗时约 **2.5~2.9 秒**的 `D3DCompile` 全部移至构建期离线编译为静态 DXBC 字节码，彻底移除运行时 `d3dcompiler_47.dll` 依赖。
+* **全异步后台预热引擎**：首次有效 Present（大厅/读条期间）即以 `< 0.1 ms` 派发低优先级后台预热线程，并行完成 `nvngx_latewarp.dll` 查找与双次签名校验、伴生 Shim 校验释放、`FwShim_Init` 初始化及全部 8 个 Compute PSO 预建；预热完成前渲染主线程 0 等待透传且不中断相机/鼠标学习，切分辨率（Resize）自动复用已预热的设备与 PSO。
+* **异步鼠标 Raw Input 启动与有界异步日志**：消除 `input::Start()` 潜在的最长 2 秒同步线程等待与热路径日志刷盘阻塞；同时修复 `DXGI: skipping slot` 重复刷屏、`Step` 逐步骤刷屏，以及首启未获首张 HUD 时误计入 32 帧失败位图触发 1 秒暂停的问题。
+
+### v1.0.0
+* 首发版本：零 ReShade、无调参面板、纯 INI 配置的独立 Reflex 2 Frame Warp（`dxgi.dll`），与 `dlssg_for_sm86` XeSS-FG 4X 实现 100% 生成帧匹配与零冲突共存。
+
+---
+
 ## 实机测试数据（《燕云十六声》）
 
 测试环境：`RTX 4060 Laptop` / `2560×1440` / `Win11 26300` / `dlssg_for_sm86 v0.4.3-bugfix2`（`Engine=XeSS`, `MaxGeneratedFrames=3` 即 4X, `Mode=Performance`, `FlowResolution=Coarse`）+ 本插件（`ThirdPersonLeadMs=8` 默认基准）：

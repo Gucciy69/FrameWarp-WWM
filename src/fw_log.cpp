@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "fw_log.hpp"
+#include "fw_lifecycle.hpp"
+#include "fw_common.hpp"
 
 #include <windows.h>
 
@@ -43,6 +45,47 @@ void EnsureOpenLocked() {
 
 }  // namespace
 
+namespace {
+struct Entry {
+  Job run;
+  alignas(std::max_align_t) unsigned char data[1152];
+};
+Entry entries[512]{};
+SRWLOCK pending = SRWLOCK_INIT;
+size_t head = 0, tail = 0;
+}  // namespace
+
+void* TryReserve(Job job) noexcept {
+  if (!TryAcquireSRWLockExclusive(&pending)) return nullptr;
+  if (tail - head == std::size(entries)) {
+    ReleaseSRWLockExclusive(&pending);
+    return nullptr;
+  }
+  Entry& entry = entries[tail % std::size(entries)];
+  entry.run = job;
+  return entry.data;
+}
+
+void Commit() noexcept {
+  ++tail;
+  ReleaseSRWLockExclusive(&pending);
+}
+
+// Only the maintenance thread consumes. Leave the slot occupied while calling
+// out, so no producer can overwrite the captured object.
+void Drain() {
+  for (size_t i = 0; i < std::size(entries); ++i) {
+    AcquireSRWLockExclusive(&pending);
+    Entry* entry = head != tail ? &entries[head % std::size(entries)] : nullptr;
+    ReleaseSRWLockExclusive(&pending);
+    if (!entry) return;
+    try { entry->run(entry->data); } catch (...) {}
+    AcquireSRWLockExclusive(&pending);
+    ++head;
+    ReleaseSRWLockExclusive(&pending);
+  }
+}
+
 void Configure(Level level, const std::filesystem::path& file_path) {
   std::lock_guard lock(g_mutex);
   g_level.store(static_cast<int>(level), std::memory_order_release);
@@ -69,6 +112,12 @@ void Write(Level level, const char* text) {
   const int cur = g_level.load(std::memory_order_acquire);
   if (cur <= static_cast<int>(Level::kOff) || static_cast<int>(level) > cur) return;
 
+  if (t_callback_depth && !t_background) {
+    char copy[1024]{};
+    std::snprintf(copy, sizeof(copy), "%s", text);
+    Defer([level, copy] { Write(level, copy); });
+    return;
+  }
   SYSTEMTIME st{};
   GetLocalTime(&st);
   const DWORD pid = GetCurrentProcessId();

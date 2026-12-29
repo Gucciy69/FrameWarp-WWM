@@ -9,7 +9,6 @@
 #include <windows.h>
 #include <winreg.h>
 #include <d3d12.h>
-#include <d3dcompiler.h>
 #include <wrl/client.h>
 
 #include <atomic>
@@ -24,8 +23,19 @@
 
 #include "frame_warp_math.hpp"
 #include "fw_log.hpp"
+#include "fw_lifecycle.hpp"
 #include "latewarp_utils.hpp"
 #include "nr_parameters.hpp"
+
+// Offline-compiled DXBC compute shader bytecode (compiled at build time via fxc.exe /O3).
+#include "fw_cs_hud_mask.h"
+#include "fw_cs_hud_compose.h"
+#include "fw_cs_edges.h"
+#include "fw_cs_weapon_layer.h"
+#include "fw_cs_depth24.h"
+#include "fw_cs_hold.h"
+#include "fw_cs_debug.h"
+#include "fw_cs_background.h"
 
 namespace fw::runtime {
 
@@ -69,6 +79,12 @@ inline const char* StateName(State s) {
 
 // One warp's inputs. Every texture the runtime reads is in NON_PIXEL_SHADER_RESOURCE.
 struct Inputs {
+  const std::atomic<uint64_t>* frame_generation = nullptr;
+  uint64_t generation = 0;
+  bool Invalidated() const {
+    return g_callbacks.Closed() || g_faulted.load() || g_process_terminating.load() ||
+           (frame_generation && frame_generation->load(std::memory_order_acquire) != generation);
+  }
   ID3D12Resource* backbuffer = nullptr;  // in PRESENT before and after
   ID3D12Resource* depth = nullptr;
   uint32_t depth_w = 0, depth_h = 0;  // the part of the depth texture that holds the frame
@@ -125,11 +141,47 @@ struct Inputs {
   bool viewmodel_layer = false;
 };
 
+struct WarmupTiming {
+  double dispatched = 0, entered = 0, finished = 0;
+  double locate_ms = -1, start_ms = -1, pso_ms = -1;
+  uint8_t pso_mask = 0;
+  DWORD thread = 0;
+  const char* stage = "dispatch";
+};
+
 class Host {
  public:
+  // Worker only. Locate takes its own lock. Publication is the caller's last operation.
+  bool PrepareOnDevice(ID3D12Device* device, const std::wstring& runtime_path,
+                       const std::filesystem::path& self_dir, const std::filesystem::path& exe_dir,
+                       const std::atomic_bool& cancel, WarmupTiming& timing) {
+    if (!device || cancel.load(std::memory_order_acquire)) return false;
+    timing.stage = "locate";
+    double begin = ClockMs();
+    const auto result = Locate(runtime_path, self_dir, exe_dir, cancel);
+    timing.locate_ms = ClockMs() - begin;
+    if (result != State::kOff || !located() || cancel.load(std::memory_order_acquire)) return false;
+
+    std::lock_guard guard(lock_);
+    timing.stage = "start";
+    begin = ClockMs();
+    const bool started = Start(device, cancel);
+    timing.start_ms = ClockMs() - begin;
+    if (!started || cancel.load(std::memory_order_acquire)) return false;
+
+    timing.stage = "pso";
+    begin = ClockMs();
+    const bool built = BuildPipelines(cancel, timing.pso_mask);
+    timing.pso_ms = ClockMs() - begin;
+    if (!built || cancel.load(std::memory_order_acquire)) return false;
+    state_ = State::kReady;
+    timing.stage = "none";
+    return true;
+  }
+
   // Once: locate nvngx_latewarp.dll and extract companion shim fw_nvngx.dll.
   State Locate(const std::wstring& runtime_path, const std::filesystem::path& self_dir,
-               const std::filesystem::path& exe_dir) {
+               const std::filesystem::path& exe_dir, const std::atomic_bool& cancel) {
     std::lock_guard guard(lock_);
     if (state_ != State::kOff) return state_;
     std::vector<std::filesystem::path> candidates;
@@ -154,9 +206,11 @@ class Host {
     if (!exe_dir.empty()) {
       candidates.push_back(exe_dir / L"nvngx_latewarp.dll");
     }
+    if (cancel.load(std::memory_order_acquire)) return state_;
     for (const auto& finals : FinalsCopies()) candidates.push_back(finals);
 
     for (const auto& c : candidates) {
+      if (cancel.load(std::memory_order_acquire)) return state_;
       if (!c.empty() && std::filesystem::is_regular_file(c, error)) {
         path_ = c.wstring();
         break;
@@ -167,14 +221,18 @@ class Host {
                  "nvngx_latewarp.dll was not found at [FrameWarp] RuntimePath, in Streamline\\, beside the DLL/game, "
                  "or in Steam THE FINALS.");
     }
+    if (cancel.load(std::memory_order_acquire)) return state_;
     version_ = fw::latewarp::FileVersion(path_);
     fw::log::Printf(fw::log::Level::kInfo, "FrameWarp: runtime %ls, version %s", path_.c_str(),
                     version_.empty() ? "unknown" : version_.c_str());
+    if (cancel.load(std::memory_order_acquire)) return state_;
     if (!fw::latewarp::SignedByNvidia(path_)) {
       return Set(State::kUnsigned, "nvngx_latewarp.dll does not carry NVIDIA's signature; not loaded.");
     }
-    shim_ = fw::latewarp::ExtractShim();
-    if (shim_.empty()) {
+    if (cancel.load(std::memory_order_acquire)) return state_;
+    shim_path_ = fw::latewarp::ExtractShim(cancel);
+    if (cancel.load(std::memory_order_acquire)) return state_;
+    if (shim_path_.empty()) {
       return Set(State::kNoShim, "fw_nvngx.dll could not be extracted or verified.");
     }
     located_ = true;
@@ -192,20 +250,24 @@ class Host {
 
   // Records the warp of `in.backbuffer` and submits it on `queue`, ahead of the present. False when nothing was
   // submitted (the frame goes out as it is). Never blocks indefinitely for the GPU.
-  bool Warp(ID3D12CommandQueue* queue, const Inputs& given) {
+  bool Warp(ID3D12CommandQueue* queue, const Inputs& given, bool& waiting_for_hud) {
+    waiting_for_hud = false;
+    const double begin = ClockMs();
     Inputs in = given;  // its depth may be swapped for one turned into R32_FLOAT (DepthAsFloat)
     if (queue == nullptr || in.backbuffer == nullptr || in.depth == nullptr) return false;
     std::lock_guard guard(lock_);
-    if (!located_ || (state_ != State::kOff && state_ != State::kReady)) return false;
-    Microsoft::WRL::ComPtr<ID3D12Device> device;
-    if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device)))) return false;
-    Step("start");
-    if (state_ == State::kOff && !Start(device.Get())) return false;
-    if (device.Get() != device_.Get()) return false;  // another device than the one the runtime was started on
+    if (!located_ || state_ != State::kReady) return false;
+    Microsoft::WRL::ComPtr<IUnknown> identity;
+    if (FAILED(queue->GetDevice(IID_PPV_ARGS(&identity))) || identity.Get() != identity_.Get()) return false;
     Step("back buffer description");
     const D3D12_RESOURCE_DESC bd = in.backbuffer->GetDesc();
     Step("pictures");
+    const double pictures = ClockMs();
+    const bool allocating = !colour_ || picture_.Width != bd.Width || picture_.Height != bd.Height ||
+                            picture_.Format != bd.Format;
     if (!Pictures(bd)) return false;
+    if (allocating) pictures_ms_ = ClockMs() - pictures;
+    bool created = false;
     const uint32_t slot_index = static_cast<uint32_t>(next_ % kSlots);
     Slot& slot = slots_[slot_index];
     const uint64_t completed = fence_->GetCompletedValue();
@@ -254,14 +316,18 @@ class Host {
           l->Close();
           return Fault(WaitResultName(wr));
         }
-        ReleaseFeature();
+        if (!ReleaseFeature()) return Fault("ReleaseFeature");
       }
       P()->Set("Latewarp.Output.Width", static_cast<unsigned>(bd.Width));
       P()->Set("Latewarp.Output.Height", static_cast<unsigned>(bd.Height));
       P()->Set("CreationNodeMask", 1u);
       P()->Set("VisibilityNodeMask", 1u);
+      if (in.Invalidated()) { l->Close(); return false; }
       Step("CreateFeature");
+      const double creation = ClockMs();
       const int r = create_(create_fn_, l, kFeature, &params_, reinterpret_cast<void**>(&feature_));
+      feature_ms_ = ClockMs() - creation;
+      created = true;
       if (r != 1 || feature_ == nullptr) {
         feature_ = nullptr;
         l->Close();
@@ -269,9 +335,6 @@ class Host {
       }
       width_ = static_cast<uint32_t>(bd.Width);
       height_ = bd.Height;
-      char text[96];
-      std::snprintf(text, sizeof(text), "NVIDIA's feature (NGX 15) created for %ux%u.", width_, height_);
-      Log(text);
     }
     // The picture as it is, read by the runtime.
     Step("copy of the back buffer");
@@ -322,10 +385,12 @@ class Host {
     }
     bool hud = hudless != nullptr && ui != nullptr;
     if (!hud && in.hud_required && !mask_off_) {
-      l->Close();
       no_hud_.fetch_add(1, std::memory_order_relaxed);
+      if (FAILED(l->Close())) return Fail("command list close while waiting for HUD");
+      waiting_for_hud = !hud_established_;
       return false;
     }
+    const bool real_hud = hud;
     // What is near stays: the weapon in the hands.
     const bool held = in.hold_near_m > 0 && Hold(l, in, slot_index);
     if (held) slot.held = true;
@@ -361,15 +426,18 @@ class Host {
     P()->Set("Latewarp.UsePremultiplyUIAlpha", 0u);
     P()->Set("Latewarp.IsRenderedFrame", 0u);
     P()->Set("Latewarp.FrameID", ++frame_id_);
+    if (in.Invalidated()) { l->Close(); return false; }
     Step("EvaluateFeature");
+    const double evaluation = ClockMs();
     const int r = evaluate_(evaluate_fn_, l, feature_, &params_, nullptr);
+    const double evaluate_ms = ClockMs() - evaluation;
     if (r != 1) {
       l->Close();
       const WaitResult wr = WaitIdle(queue);
       if (wr != WaitResult::kCompleted) {
         return Fault(WaitResultName(wr));
       }
-      ReleaseFeature();
+      if (!ReleaseFeature()) return Fault("ReleaseFeature");
       return Fail(r == kPlatformError
                       ? "EvaluateFeature 0xBAD00002: NVIDIA's runtime could not launch its shaders "
                         "(NvAPI_D3D12_LaunchCubinShader; check sl.log)"
@@ -386,7 +454,9 @@ class Host {
     Barrier(l, output_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     if (FAILED(l->Close())) return Fail("command list close");
     ID3D12CommandList* lists[] = {l};
+    if (in.Invalidated()) return false;
     Step("ExecuteCommandLists");
+    const double submit = ClockMs();
     queue->ExecuteCommandLists(1, lists);
     const uint64_t target = fence_value_ + 1;
     if (FAILED(queue->Signal(fence_.Get(), target))) {
@@ -395,7 +465,17 @@ class Host {
     fence_value_ = target;
     slot.done = target;
     ++next_;
-    warps_.fetch_add(1, std::memory_order_relaxed);
+    hud_established_ |= real_hud;
+    if (warps_.fetch_add(1, std::memory_order_relaxed) == 0) {
+      const double elapsed = ClockMs() - begin;
+      fw::log::Defer([w = width_, h = height_, pic = pictures_ms_, feature = feature_ms_, elapsed,
+                      allocating, created, evaluate_ms, submit_ms = ClockMs() - submit, tid = GetCurrentThreadId()] {
+        fw::log::Printf(fw::log::Level::kInfo,
+                        "FrameWarp: first Warp submitted tid=%lu size=%ux%u pictures_ms=%.3f create_feature_ms=%.3f "
+                        "evaluate_ms=%.3f submit_ms=%.3f warp_ms=%.3f pictures_this_frame=%d feature_this_frame=%d",
+                        tid, w, h, pic, feature, evaluate_ms, submit_ms, elapsed, int(allocating), int(created));
+      });
+    }
     Step("");
     return true;
   }
@@ -431,39 +511,25 @@ class Host {
   // unloaded while the log sinks it was given still exist. Frame Warp stays off afterwards.
   // Only releases feature, internal textures, and snippet module if GPU wait strictly completes.
   WaitResult Shutdown(ID3D12CommandQueue* queue) {
+    const WaitResult result = Release(queue);
+    if (result != WaitResult::kCompleted) return result;
+    if (g_faulted.load() || g_process_terminating.load()) return WaitResult::kFailed;
     std::lock_guard guard(lock_);
-    if (state_ == State::kFaulted) return WaitResult::kFailed;
-    if (feature_ != nullptr || fence_value_ > 0) {
-      const WaitResult wr = queue != nullptr ? WaitIdle(queue) : WaitIdleAll();
-      if (wr != WaitResult::kCompleted) {
-        Fault(WaitResultName(wr));
-        return wr;
-      }
-      ReleaseFeature();
+    if (init_succeeded_) {
+      const int status = shutdown1_fn_ ? shutdown_device_(shutdown1_fn_, device_.Get()) : shutdown_(shutdown_fn_);
+      if (status != 1) return WaitResult::kFailed;
+      init_succeeded_ = false;
     }
-    colour_.Reset();
-    output_.Reset();
-    ui_.Reset();
-    scene_.Reset();
-    nowarp_.Reset();
-    memory_.Reset();
-    hud_history_.Reset();
-    layer_scene_.Reset();
-    layer_ui_.Reset();
-    depth_float_.Reset();
-    ResetBackground();
-    mask_tick_ = 0;
-    picture_ = {};
-    if (snippet_ != nullptr) {
-      if (shutdown_device_ != nullptr && shutdown1_fn_ != nullptr && device_) {
-        shutdown_device_(shutdown1_fn_, device_.Get());
-      } else if (shutdown_ != nullptr && shutdown_fn_ != nullptr) {
-        shutdown_(shutdown_fn_);
-      }
-      FreeLibrary(snippet_);
-      snippet_ = nullptr;
-      Log("NVIDIA's runtime shut down and unloaded, before the game's Streamline.");
-    }
+    if (g_faulted.load() || g_process_terminating.load() || (snippet_ && !FreeLibrary(snippet_))) return WaitResult::kFailed;
+    snippet_ = nullptr;
+    create_fn_ = evaluate_fn_ = release_fn_ = shutdown_fn_ = shutdown1_fn_ = nullptr;
+    if (g_faulted.load() || g_process_terminating.load() || (shim_ && !FreeLibrary(shim_))) return WaitResult::kFailed;
+    shim_ = nullptr;
+    create_ = nullptr;
+    evaluate_ = nullptr;
+    release_ = nullptr;
+    shutdown_ = nullptr;
+    shutdown_device_ = nullptr;
     if (located_ && state_ != State::kFailed && state_ != State::kFaulted) {
       state_ = State::kFailed;
       why_ = "the game's Streamline shut down";
@@ -476,14 +542,15 @@ class Host {
   WaitResult Release(ID3D12CommandQueue* queue) {
     std::lock_guard guard(lock_);
     if (state_ == State::kFaulted) return WaitResult::kFailed;
-    if (feature_ != nullptr || fence_value_ > 0) {
+    if (feature_ != nullptr || colour_ || depth_float_) {
       const WaitResult wr = queue != nullptr ? WaitIdle(queue) : WaitIdleAll();
       if (wr != WaitResult::kCompleted) {
         Fault(WaitResultName(wr));
         return wr;
       }
-      ReleaseFeature();
+      if (!ReleaseFeature()) return WaitResult::kFailed;
     }
+    for (auto& slot : slots_) slot.masked = slot.held = false;
     colour_.Reset();
     output_.Reset();
     ui_.Reset();
@@ -496,6 +563,7 @@ class Host {
     depth_float_.Reset();
     ResetBackground();
     mask_tick_ = 0;
+    hud_established_ = false;
     picture_ = {};
     width_ = height_ = 0;
     return WaitResult::kCompleted;
@@ -529,411 +597,7 @@ class Host {
     bool held = false;    // its list held what is near; likewise
   };
 
-  // ---- 1. HUD mask extraction shader
-  static constexpr char kMaskShader[] = R"(
-Texture2D<float4> Real : register(t0);
-Texture2D<float4> Hudless : register(t1);
-RWTexture2D<float4> Ui : register(u0);
-RWByteAddressBuffer Count : register(u1);
-RWTexture2D<float> History : register(u2);
-cbuffer Params : register(b0) { uint2 size; float tolerance; uint slot; };
-bool Hud(int2 p) {
-  const float3 d = abs(Real[p].rgb - Hudless[p].rgb);
-  return max(d.r, max(d.g, d.b)) > tolerance;
-}
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-  if (any(id.xy >= size)) return;
-  const bool centre = Hud(int2(id.xy));
-  bool hud = centre;
-  [unroll] for (int y = -1; y <= 1; ++y)
-    [unroll] for (int x = -1; x <= 1; ++x)
-      hud = hud || Hud(clamp(int2(id.xy) + int2(x, y), int2(0, 0), int2(size) - 1));
-  if (hud && (id.x & 3) == 0 && (id.y & 3) == 0) Count.InterlockedAdd(slot * 4, 1);
-  float a = centre ? 1.0 : (hud ? 0.5 : 0.0);
-  a = max(a, History[id.xy] * 0.5);
-  if (a < 0.2) a = 0;
-  History[id.xy] = a;
-  Ui[id.xy] = a > 0 ? float4(Real[id.xy].rgb, a) : float4(0, 0, 0, 0);
-}
-)";
-
-  // ---- 2. HUD compose shader for generated frames
-  static constexpr char kComposeShader[] = R"(
-Texture2D<float4> Real : register(t0);
-Texture2D<float4> Scene : register(t1);
-Texture2D<float4> Ui : register(t2);
-RWTexture2D<float4> Out : register(u0);
-cbuffer Params : register(b0) { uint2 size; };
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-  if (any(id.xy >= size)) return;
-  Out[id.xy] = Ui[id.xy].a > 0.5 ? float4(Scene[id.xy].rgb, 1) : Real[id.xy];
-}
-)";
-
-  // ---- 3. Edges & holes repair shader
-  static constexpr char kEdgeShader[] = R"(
-Texture2D<float4> Source : register(t0);
-Texture2D<float4> Newer : register(t1);
-Texture2D<float4> Ui : register(t2);
-Texture2D<float4> Older : register(t3);
-Texture2D<float> Depth : register(t4);
-Texture2D<float> NewerDepth : register(t5);
-Texture2D<float> OlderDepth : register(t6);
-Texture2D<float> Held : register(t7);
-Texture2D<float4> BgColour : register(t8);
-Texture2D<float> BgDepth : register(t9);
-RWTexture2D<float4> Out : register(u0);
-SamplerState Linear : register(s0);
-cbuffer Params : register(b0) {
-  row_major float4x4 to_drawn;
-  row_major float4x4 to_newer;
-  row_major float4x4 to_older;
-  uint2 size;
-  uint2 depth_size;
-  float far_z;
-  uint flags;
-  float hold;  // HoldNearCm in metres: what is nearer stays in place, 0 none
-  float4 lin;  // the projection's [10], [11], [14], [15]: a depth's distance
-};
-float2 Uv(float4x4 m, float4 c, out bool inside, out float z) {
-  const float4 p = mul(c, m);
-  const float3 n = p.xyz / p.w;
-  const float2 uv = float2(n.x * 0.5 + 0.5, 0.5 - n.y * 0.5);
-  const float2 margin = 0.5 / float2(size);
-  inside = p.w > 0 && all(uv >= margin) && all(uv <= 1 - margin);
-  z = n.z;
-  return uv;
-}
-float DepthAt(Texture2D<float> t, float2 uv) {
-  const int2 q = clamp(int2(uv * float2(depth_size)), int2(0, 0), int2(depth_size) - 1);
-  return t.Load(int3(q, 0));
-}
-float Dist(float d) { return min(abs((lin.z - d * lin.w) / (d * lin.y - lin.x)), 1e6); }
-bool Same(float a, float b) {
-  const float da = Dist(a), db = Dist(b);
-  return abs(da - db) <= 0.04 * max(da, db);
-}
-void Put(uint2 at, float3 c, float3 tint) {
-  Out[at] = float4((flags & 64) != 0 ? lerp(c, tint, 0.6) : c, 1);
-}
-int2 Texel(float2 uv) { return clamp(int2(uv * float2(size)), int2(0, 0), int2(size) - 1); }
-bool Background(uint2 at, float2 ndc) {
-  const float4x4 to_bg = (flags & 256) != 0 ? to_newer : to_drawn;
-  bool inside, shown;
-  float z;
-  if (hold > 0) {
-    float own = DepthAt(Depth, Uv(to_drawn, float4(ndc, far_z, 1), shown, z));
-    [unroll] for (int i = 0; i < 3; ++i) own = DepthAt(Depth, Uv(to_drawn, float4(ndc, own, 1), shown, z));
-    if (Dist(own) < 1.5 * hold) return false;
-  }
-  float2 b = Uv(to_bg, float4(ndc, far_z, 1), inside, z);
-  float d = BgDepth[Texel(b)];
-  [unroll] for (int i = 0; i < 3; ++i) {
-    if (!(d >= 0) || !inside) return false;
-    b = Uv(to_bg, float4(ndc, d, 1), inside, z);
-    d = BgDepth[Texel(b)];
-  }
-  if (!(d >= 0) || !inside) return false;
-  const float2 drawn = Uv(to_drawn, float4(ndc, d, 1), shown, z);
-  if (!shown || Held[Texel(drawn)] < 0.5) return false;
-  Put(at, BgColour[Texel(b)].rgb, float3(1, 1, 0));
-  return true;
-}
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-  if (any(id.xy >= size)) return;
-  if ((flags & 2) != 0 && Ui[id.xy].a > 0.5) return;
-  const float2 uv = (float2(id.xy) + 0.5) / float2(size);
-  const float2 ndc = float2(uv.x * 2 - 1, 1 - uv.y * 2);
-  bool inside, shown;
-  float z;
-  const float2 drawn = Uv(to_drawn, float4(ndc, far_z, 1), inside, z);
-  if (!inside) {
-    if ((flags & 1) != 0) {
-      const float2 p = Uv(to_newer, float4(ndc, far_z, 1), shown, z);
-      if (shown) {
-        Put(id.xy, Newer.SampleLevel(Linear, p, 0).rgb, float3(1, 0.5, 0));
-        return;
-      }
-    }
-    if ((flags & 4) != 0) {
-      const float2 p = Uv(to_older, float4(ndc, far_z, 1), shown, z);
-      if (shown) {
-        Put(id.xy, Older.SampleLevel(Linear, p, 0).rgb, float3(1, 0.5, 0));
-        return;
-      }
-    }
-    Put(id.xy, Source.SampleLevel(Linear, saturate(drawn), 0).rgb, float3(1, 0.5, 0));
-    return;
-  }
-  if ((flags & 128) != 0 && Held[id.xy] < 0.5 && Background(id.xy, ndc)) return;
-  if ((flags & 8) == 0) return;
-  float d = DepthAt(Depth, drawn);
-  [unroll] for (int i = 0; i < 3; ++i) d = DepthAt(Depth, Uv(to_drawn, float4(ndc, d, 1), shown, z));
-  const float d2 = DepthAt(Depth, Uv(to_drawn, float4(ndc, d, 1), shown, z));
-  if (Same(d, d2)) return;
-  const bool first_far = Dist(d) > Dist(d2);
-  const float back = first_far ? d : d2, front = first_far ? d2 : d;
-  if (Dist(back) < 1.3 * Dist(front)) return;
-  if (hold > 0 && Dist(front) < hold) return;
-  if ((flags & 1) != 0) {
-    const float2 p = Uv(to_newer, float4(ndc, back, 1), shown, z);
-    if (shown && ((flags & 16) == 0 || Same(DepthAt(NewerDepth, p), z))) {
-      Put(id.xy, Newer.SampleLevel(Linear, p, 0).rgb, float3(0, 0.3, 1));
-      return;
-    }
-  }
-  if ((flags & 4) != 0 && (flags & 32) != 0) {
-    const float2 p = Uv(to_older, float4(ndc, back, 1), shown, z);
-    if (shown && Same(DepthAt(OlderDepth, p), z)) Put(id.xy, Older.SampleLevel(Linear, p, 0).rgb, float3(0, 1, 1));
-  }
-}
-)";
-
-  // ---- 4. Weapon layer separation shader
-  static constexpr char kLayerShader[] = R"(
-Texture2D<float4> Scene : register(t0);
-Texture2D<float4> Real : register(t1);
-Texture2D<float> Held : register(t2);
-Texture2D<float4> Ui : register(t3);
-Texture2D<float4> Newer : register(t4);
-RWTexture2D<float4> OutScene : register(u0);
-RWTexture2D<float4> OutUi : register(u1);
-SamplerState Linear : register(s0);
-cbuffer Params : register(b0) { row_major float4x4 to_newer; uint2 size; float far_z; uint flags; };
-bool Inside(int2 p) { return all(p >= 0) && all(p < int2(size)); }
-static const int2 kDirs[8] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1)};
-bool HeldNear(int2 p, int r) {
-  if (Held[p] >= 0.5) return true;
-  [unroll] for (int i = 0; i < 8; ++i) {
-    const int2 a = p + kDirs[i] * r, b = p + kDirs[i] * (r / 2);
-    if ((Inside(a) && Held[a] >= 0.5) || (Inside(b) && Held[b] >= 0.5)) return true;
-  }
-  return false;
-}
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-  if (any(id.xy >= size)) return;
-  const int2 p = int2(id.xy);
-  const float4 ui = (flags & 2) != 0 ? Ui[p] : float4(0, 0, 0, 0);
-  const bool held = Held[p] >= 0.5;
-  if (!held && !HeldNear(p, 24)) {
-    OutScene[p] = Scene[p];
-    OutUi[p] = ui;
-    return;
-  }
-  OutUi[p] = !held ? ui : (ui.a > 0.5 ? ui : float4(Real[p].rgb, 1));
-  if ((flags & 1) != 0) {
-    const float2 uv = (float2(p) + 0.5) / float2(size);
-    const float4 c = mul(float4(uv.x * 2 - 1, 1 - uv.y * 2, far_z, 1), to_newer);
-    if (c.w > 0) {
-      const float2 n = c.xy / c.w;
-      const float2 nuv = float2(n.x * 0.5 + 0.5, 0.5 - n.y * 0.5);
-      const int2 q = int2(nuv * float2(size));
-      if (all(nuv >= 0) && all(nuv <= 1) && Inside(q) && !HeldNear(q, 64)) {
-        OutScene[p] = float4(Newer.SampleLevel(Linear, nuv, 0).rgb, 1);
-        return;
-      }
-    }
-  }
-  float3 sum = 0;
-  float found = 0;
-  [unroll] for (int i = 0; i < 8; ++i) {
-    [loop] for (int step = 16; step <= 512; step *= 2) {
-      const int2 q = p + kDirs[i] * step;
-      if (!Inside(q)) break;
-      if (!HeldNear(q, 24)) {
-        sum += Scene[q].rgb;
-        found += 1;
-        break;
-      }
-    }
-  }
-  OutScene[p] = found > 0 ? float4(sum / found, 1) : Scene[p];
-}
-)";
-
-  // ---- 5. 24-bit depth unpack shader
-  static constexpr char kDepthShader[] = R"(
-Texture2D<uint> Bits : register(t0);
-RWTexture2D<float> Depth : register(u0);
-cbuffer Params : register(b0) { uint2 size; };
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-  if (any(id.xy >= size)) return;
-  Depth[id.xy] = float(Bits[id.xy] & 0xFFFFFF) / 16777215.0;
-}
-)";
-
-  // ---- 6. Near / moving / colour hold mask shader
-  static constexpr char kHoldShader[] = R"(
-Texture2D<float> Depth : register(t0);
-Texture2D<float> Before : register(t1);
-Texture2D<float2> Motion : register(t2);
-RWTexture2D<float> Mask : register(u0);
-RWByteAddressBuffer Count : register(u1);
-RWTexture2D<float> Memory : register(u2);
-Texture2D<float4> Now : register(t3);
-Texture2D<float4> Was : register(t4);
-cbuffer Params : register(b0) {
-  uint2 size; uint2 depth_size;
-  float a; float b; float c; float limit;
-  uint slot; uint grow; uint moving; uint camera_included;
-  float2 mv_scale; uint2 mv_size;
-  float reach; float min_uv; float decay; uint remember;
-  row_major float4x4 to_prev;
-};
-float DistanceAt(float d) {
-  const float den = c * d - a;
-  return abs(den) > 1e-12 ? abs(b / den) : 1e30;
-}
-bool NearAt(float d) { return DistanceAt(d) < limit; }
-bool CameraMotion(float2 uv, float d, out float2 cam) {
-  const float4 prev = mul(float4(uv.x * 2 - 1, 1 - uv.y * 2, d, 1), to_prev);
-  cam = float2(0, 0);
-  if (!(prev.w > 1e-6)) return false;
-  cam = float2(prev.x / prev.w * 0.5 + 0.5, 0.5 - prev.y / prev.w * 0.5) - uv;
-  return true;
-}
-float3 Tone(float3 c) { c = max(c, 0); return c / (1 + c); }
-float Differ(float3 x, float3 y) { const float3 d = abs(Tone(x) - Tone(y)); return max(d.r, max(d.g, d.b)); }
-bool Inside(float2 uv) { return all(uv >= 0) && all(uv <= 1); }
-bool StaysByColour(uint2 at, int2 q) {
-  const float2 uv = (float2(at) + 0.5) / float2(size);
-  float2 cam;
-  if (!CameraMotion(uv, Depth[q], cam) || length(cam) < 1.5 * min_uv || !Inside(uv + cam)) return false;
-  const int2 from = int2((uv + cam) * float2(size));
-  float still = 0, world = 0;
-  [unroll] for (int y = -2; y <= 2; ++y)
-    [unroll] for (int x = -2; x <= 2; ++x) {
-      const int2 o = int2(x, y);
-      const int2 a = clamp(int2(at) + o, int2(0, 0), int2(size) - 1);
-      const float3 now = Now[a].rgb;
-      still += Differ(now, Was[a].rgb);
-      world += Differ(now, Was[clamp(from + o, int2(0, 0), int2(size) - 1)].rgb);
-    }
-  return world > 2.0 && still < 0.25 * world;
-}
-bool BesideNear(int2 q) {
-  static const int2 kDirs[8] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1)};
-  const float scale = float(depth_size.x) / float(size.x);
-  [unroll] for (int k = 1; k <= 3; ++k) {
-    const int step = max(1, int(8.0 * k * scale));
-    [unroll] for (int i = 0; i < 8; ++i) {
-      const int2 p = clamp(q + kDirs[i] * step, int2(0, 0), int2(depth_size) - 1);
-      if (NearAt(Depth[p])) return true;
-    }
-  }
-  return false;
-}
-bool Moving(int2 p) {
-  const float d = Depth[p];
-  if (DistanceAt(d) >= reach) return false;
-  const float2 uv = (float2(p) + 0.5) / float2(depth_size);
-  float2 cam;
-  if (!CameraMotion(uv, d, cam)) return false;
-  const float moved = length(cam);
-  if (!(moved >= min_uv)) return false;
-  const int2 m = clamp(int2(uv * float2(mv_size)), int2(0, 0), int2(mv_size) - 1);
-  const float2 mv = Motion[m] * mv_scale;
-  const float2 total = camera_included != 0 ? mv : mv + cam;
-  return length(total) < 0.3 * moved;
-}
-bool NearDepth(int2 p) { return NearAt(Depth[p]) || NearAt(Before[p]); }
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-  if (any(id.xy >= size)) return;
-  const int2 q = int2((float2(id.xy) + 0.5) * float2(depth_size) / float2(size));
-  const int r = 2 + int(grow), s = max(1, (2 * r + 5) / 6), n = (2 * r + s - 1) / s;
-  bool near = false, moved = false;
-  [loop] for (int i = 0; i <= n && !near && !moved; ++i)
-    [loop] for (int j = 0; j <= n && !near && !moved; ++j) {
-      const int2 p = clamp(q + int2(min(j * s, 2 * r) - r, min(i * s, 2 * r) - r), int2(0, 0), int2(depth_size) - 1);
-      near = NearDepth(p);
-      if (!near && (moving & 1) != 0) moved = Moving(p);
-    }
-  const bool by_colour = !near && !moved && (moving & 2) != 0 && BesideNear(q) && StaysByColour(id.xy, q);
-  float kept = 0;
-  if (remember != 0) {
-    const float was = Memory[id.xy];
-    kept = max(moved ? 1.0 : 0.0, (was == was ? was : 0.0) * decay);
-    Memory[id.xy] = kept;
-  }
-  const bool held = near || moved || by_colour || kept >= 0.5;
-  if (held && (id.x & 3) == 0 && (id.y & 3) == 0) Count.InterlockedAdd(slot * 4, 1);
-  Mask[id.xy] = held ? 1.0 : 0.0;
-}
-)";
-
-  // ---- 7. Debug overlay tint shader
-  static constexpr char kDebugShader[] = R"(
-Texture2D<float> Held : register(t0);
-Texture2D<float4> Ui : register(t1);
-RWTexture2D<float4> Out : register(u0);
-cbuffer Params : register(b0) { uint2 size; uint held; uint hud; };
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-  if (any(id.xy >= size)) return;
-  float4 c = Out[id.xy];
-  if (held != 0 && Held[id.xy] > 0.5) c.rgb = lerp(c.rgb, float3(0, 1, 0), 0.4);
-  if (hud != 0 && Ui[id.xy].a > 0.5) c.rgb = lerp(c.rgb, float3(1, 0, 1), 0.4);
-  Out[id.xy] = c;
-}
-)";
-
-  // ---- 8. Historical background buffer shader
-  static constexpr char kBackgroundShader[] = R"(
-Texture2D<float4> Scene : register(t0);
-Texture2D<float> Depth : register(t1);
-Texture2D<float> Held : register(t2);
-Texture2D<float4> OldColour : register(t3);
-Texture2D<float> OldDepth : register(t4);
-RWTexture2D<float4> NewColour : register(u0);
-RWTexture2D<float> NewDepth : register(u1);
-SamplerState Linear : register(s0);
-cbuffer Params : register(b0) { uint2 size; uint2 depth_size; uint keep; uint3 pad; row_major float4x4 to_prev; };
-bool HeldNear(int2 p) {
-  static const int2 kDirs[8] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1)};
-  if (Held[p] >= 0.5) return true;
-  [unroll] for (int i = 0; i < 8; ++i)
-    [unroll] for (int r = 3; r <= 6; r += 3) {
-      const int2 q = clamp(p + kDirs[i] * r, int2(0, 0), int2(size) - 1);
-      if (Held[q] >= 0.5) return true;
-    }
-  return false;
-}
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-  if (any(id.xy >= size)) return;
-  if (!HeldNear(int2(id.xy))) {
-    const int2 q = clamp(int2((float2(id.xy) + 0.5) * float2(depth_size) / float2(size)), int2(0, 0), int2(depth_size) - 1);
-    NewColour[id.xy] = float4(Scene[id.xy].rgb, 1);
-    NewDepth[id.xy] = Depth[q];
-    return;
-  }
-  NewColour[id.xy] = float4(0, 0, 0, 0);
-  NewDepth[id.xy] = -1;
-  if (keep == 0) return;
-  const float2 uv = (float2(id.xy) + 0.5) / float2(size);
-  float d = OldDepth[id.xy];
-  float2 p = uv;
-  [unroll] for (int i = 0; i < 3; ++i) {
-    if (!(d >= 0)) return;
-    const float4 prev = mul(float4(uv.x * 2 - 1, 1 - uv.y * 2, d, 1), to_prev);
-    if (!(prev.w > 1e-6)) return;
-    p = float2(prev.x / prev.w * 0.5 + 0.5, 0.5 - prev.y / prev.w * 0.5);
-    if (any(p < 0) || any(p > 1)) return;
-    d = OldDepth[clamp(int2(p * float2(size)), int2(0, 0), int2(size) - 1)];
-  }
-  if (!(d >= 0)) return;
-  const float4 c = OldColour.SampleLevel(Linear, p, 0);
-  if (c.a < 0.75) return;
-  NewColour[id.xy] = float4(c.rgb / c.a, 1);
-  NewDepth[id.xy] = d;
-}
-)";
+  // Compute shaders are offline-compiled at build time into fw_cs_*.h (DXBC).
 
   static constexpr UINT kPerSlot = 52;
   static constexpr UINT kEdgeAt = 34;
@@ -965,16 +629,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     return false;
   }
 
-  bool MaskReady() {
-    if (mask_pipeline_) return true;
-    if (mask_off_) return false;
-    HMODULE compiler = LoadLibraryW(L"d3dcompiler_47.dll");
-    auto compile = compiler ? reinterpret_cast<pD3DCompile>(GetProcAddress(compiler, "D3DCompile")) : nullptr;
-    if (compile == nullptr) return MaskFail("d3dcompiler_47.dll is missing");
-    Microsoft::WRL::ComPtr<ID3DBlob> code, errors, blob;
-    if (FAILED(compile(kMaskShader, sizeof(kMaskShader) - 1, "framewarp_hud_mask", nullptr, nullptr, "main", "cs_5_0",
-                       D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors)))
-      return MaskFail("shader");
+  bool MaskReady() const { return mask_pipeline_ != nullptr && !mask_off_; }
+
+  bool BuildPipelines(const std::atomic_bool& cancel, uint8_t& mask) {
+    if (cancel.load(std::memory_order_acquire)) return false;
+    Microsoft::WRL::ComPtr<ID3DBlob> errors, blob;
     D3D12_DESCRIPTOR_RANGE ranges[2]{};
     ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0};
     ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 2};
@@ -992,7 +651,7 @@ void main(uint3 id : SV_DispatchThreadID) {
       return MaskFail("root signature");
     D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
     pso.pRootSignature = mask_root_.Get();
-    pso.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+    pso.CS = {g_fw_cs_hud_mask, sizeof(g_fw_cs_hud_mask)};
     D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSlots * kPerSlot,
                                     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     if (FAILED(device_->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&mask_heap_)))) return MaskFail("descriptor heap");
@@ -1017,28 +676,34 @@ void main(uint3 id : SV_DispatchThreadID) {
         FAILED(mask_readback_->Map(0, nullptr, &mask_mapped)) || FAILED(list_.As(&list2_)))
       return MaskFail("counter");
     mask_counts_ = static_cast<const volatile uint32_t*>(mask_mapped);
+    if (cancel.load(std::memory_order_acquire)) return false;
     if (FAILED(device_->CreateComputePipelineState(&pso, IID_PPV_ARGS(&mask_pipeline_)))) return MaskFail("pipeline");
 
+    if (mask_pipeline_) mask |= 0x01;
+    if (cancel.load(std::memory_order_acquire)) return false;
+
     // Composition shader for generated frames
-    Microsoft::WRL::ComPtr<ID3DBlob> compose_code, compose_blob;
+    Microsoft::WRL::ComPtr<ID3DBlob> compose_blob;
     D3D12_DESCRIPTOR_RANGE compose_ranges[2]{};
     compose_ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0};
     compose_ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 3};
     parameters[0].Constants = {0, 0, 2};
     parameters[1].DescriptorTable = {2, compose_ranges};
-    if (SUCCEEDED(compile(kComposeShader, sizeof(kComposeShader) - 1, "framewarp_hud_compose", nullptr, nullptr, "main",
-                          "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &compose_code, &errors)) &&
-        SUCCEEDED(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &compose_blob, &errors)) &&
+    if (SUCCEEDED(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &compose_blob, &errors)) &&
         SUCCEEDED(device_->CreateRootSignature(0, compose_blob->GetBufferPointer(), compose_blob->GetBufferSize(),
                                                IID_PPV_ARGS(&compose_root_)))) {
       D3D12_COMPUTE_PIPELINE_STATE_DESC compose{};
       compose.pRootSignature = compose_root_.Get();
-      compose.CS = {compose_code->GetBufferPointer(), compose_code->GetBufferSize()};
+      compose.CS = {g_fw_cs_hud_compose, sizeof(g_fw_cs_hud_compose)};
+      if (cancel.load(std::memory_order_acquire)) return false;
       if (FAILED(device_->CreateComputePipelineState(&compose, IID_PPV_ARGS(&compose_pipeline_)))) compose_root_.Reset();
     }
 
+    if (compose_pipeline_) mask |= 0x02;
+    if (cancel.load(std::memory_order_acquire)) return false;
+
     // Hold shader
-    Microsoft::WRL::ComPtr<ID3DBlob> hold_code, hold_blob;
+    Microsoft::WRL::ComPtr<ID3DBlob> hold_blob;
     D3D12_DESCRIPTOR_RANGE hold_ranges[5]{};
     hold_ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0};
     hold_ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 2};
@@ -1047,38 +712,42 @@ void main(uint3 id : SV_DispatchThreadID) {
     hold_ranges[4] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 3, 0, 9};  // two pictures for colour, at 17 and 18
     parameters[0].Constants = {0, 0, kHoldConstants};
     parameters[1].DescriptorTable = {5, hold_ranges};
-    if (SUCCEEDED(compile(kHoldShader, sizeof(kHoldShader) - 1, "framewarp_hold", nullptr, nullptr, "main", "cs_5_0",
-                          D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &hold_code, &errors)) &&
-        SUCCEEDED(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &hold_blob, &errors)) &&
+    if (SUCCEEDED(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &hold_blob, &errors)) &&
         SUCCEEDED(device_->CreateRootSignature(0, hold_blob->GetBufferPointer(), hold_blob->GetBufferSize(),
                                                IID_PPV_ARGS(&hold_root_)))) {
       D3D12_COMPUTE_PIPELINE_STATE_DESC hold{};
       hold.pRootSignature = hold_root_.Get();
-      hold.CS = {hold_code->GetBufferPointer(), hold_code->GetBufferSize()};
+      hold.CS = {g_fw_cs_hold, sizeof(g_fw_cs_hold)};
+      if (cancel.load(std::memory_order_acquire)) return false;
       if (FAILED(device_->CreateComputePipelineState(&hold, IID_PPV_ARGS(&hold_pipeline_)))) hold_root_.Reset();
     }
     if (!hold_pipeline_) Log("what is near cannot be held (the shader); it moves with the warp.");
 
+    if (hold_pipeline_) mask |= 0x04;
+    if (cancel.load(std::memory_order_acquire)) return false;
+
     // Debug tint shader
-    Microsoft::WRL::ComPtr<ID3DBlob> debug_code, debug_blob;
+    Microsoft::WRL::ComPtr<ID3DBlob> debug_blob;
     D3D12_DESCRIPTOR_RANGE debug_ranges[2]{};
     debug_ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0};
     debug_ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 2};
     parameters[0].Constants = {0, 0, 4};
     parameters[1].DescriptorTable = {2, debug_ranges};
-    if (SUCCEEDED(compile(kDebugShader, sizeof(kDebugShader) - 1, "framewarp_debug", nullptr, nullptr, "main", "cs_5_0",
-                          D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &debug_code, &errors)) &&
-        SUCCEEDED(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &debug_blob, &errors)) &&
+    if (SUCCEEDED(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &debug_blob, &errors)) &&
         SUCCEEDED(device_->CreateRootSignature(0, debug_blob->GetBufferPointer(), debug_blob->GetBufferSize(),
                                                IID_PPV_ARGS(&debug_root_)))) {
       D3D12_COMPUTE_PIPELINE_STATE_DESC dbg{};
       dbg.pRootSignature = debug_root_.Get();
-      dbg.CS = {debug_code->GetBufferPointer(), debug_code->GetBufferSize()};
+      dbg.CS = {g_fw_cs_debug, sizeof(g_fw_cs_debug)};
+      if (cancel.load(std::memory_order_acquire)) return false;
       if (FAILED(device_->CreateComputePipelineState(&dbg, IID_PPV_ARGS(&debug_pipeline_)))) debug_root_.Reset();
     }
 
+    if (debug_pipeline_) mask |= 0x08;
+    if (cancel.load(std::memory_order_acquire)) return false;
+
     // EdgeFix shader (with static linear sampler)
-    Microsoft::WRL::ComPtr<ID3DBlob> edge_code, edge_blob;
+    Microsoft::WRL::ComPtr<ID3DBlob> edge_blob;
     D3D12_DESCRIPTOR_RANGE edge_ranges[2]{};
     edge_ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 10, 0, 0, 0};
     edge_ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 10};
@@ -1090,76 +759,80 @@ void main(uint3 id : SV_DispatchThreadID) {
     linear.MaxLOD = D3D12_FLOAT32_MAX;
     linear.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     D3D12_ROOT_SIGNATURE_DESC edge_desc{2, parameters, 1, &linear, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-    if (SUCCEEDED(compile(kEdgeShader, sizeof(kEdgeShader) - 1, "framewarp_edges", nullptr, nullptr, "main", "cs_5_0",
-                          D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &edge_code, &errors)) &&
-        SUCCEEDED(serialize(&edge_desc, D3D_ROOT_SIGNATURE_VERSION_1, &edge_blob, &errors)) &&
+    if (SUCCEEDED(serialize(&edge_desc, D3D_ROOT_SIGNATURE_VERSION_1, &edge_blob, &errors)) &&
         SUCCEEDED(device_->CreateRootSignature(0, edge_blob->GetBufferPointer(), edge_blob->GetBufferSize(),
                                                IID_PPV_ARGS(&edge_root_)))) {
       D3D12_COMPUTE_PIPELINE_STATE_DESC edge{};
       edge.pRootSignature = edge_root_.Get();
-      edge.CS = {edge_code->GetBufferPointer(), edge_code->GetBufferSize()};
+      edge.CS = {g_fw_cs_edges, sizeof(g_fw_cs_edges)};
+      if (cancel.load(std::memory_order_acquire)) return false;
       if (FAILED(device_->CreateComputePipelineState(&edge, IID_PPV_ARGS(&edge_pipeline_)))) edge_root_.Reset();
     }
     if (!edge_pipeline_) Log("the picture's edges are left to NVIDIA's runtime (the edge shader).");
 
+    if (edge_pipeline_) mask |= 0x10;
+    if (cancel.load(std::memory_order_acquire)) return false;
+
     // Background buffer shader
-    Microsoft::WRL::ComPtr<ID3DBlob> bg_code, bg_blob;
+    Microsoft::WRL::ComPtr<ID3DBlob> bg_blob;
     D3D12_DESCRIPTOR_RANGE bg_ranges[2]{};
     bg_ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 0, 0};
     bg_ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 5};
     parameters[0].Constants = {0, 0, 24};
     parameters[1].DescriptorTable = {2, bg_ranges};
-    if (SUCCEEDED(compile(kBackgroundShader, sizeof(kBackgroundShader) - 1, "framewarp_background", nullptr, nullptr,
-                          "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &bg_code, &errors)) &&
-        SUCCEEDED(serialize(&edge_desc, D3D_ROOT_SIGNATURE_VERSION_1, &bg_blob, &errors)) &&
+    if (SUCCEEDED(serialize(&edge_desc, D3D_ROOT_SIGNATURE_VERSION_1, &bg_blob, &errors)) &&
         SUCCEEDED(device_->CreateRootSignature(0, bg_blob->GetBufferPointer(), bg_blob->GetBufferSize(),
                                                IID_PPV_ARGS(&bg_root_)))) {
       D3D12_COMPUTE_PIPELINE_STATE_DESC bp{};
       bp.pRootSignature = bg_root_.Get();
-      bp.CS = {bg_code->GetBufferPointer(), bg_code->GetBufferSize()};
+      bp.CS = {g_fw_cs_background, sizeof(g_fw_cs_background)};
+      if (cancel.load(std::memory_order_acquire)) return false;
       if (FAILED(device_->CreateComputePipelineState(&bp, IID_PPV_ARGS(&bg_pipeline_)))) bg_root_.Reset();
     }
     if (!bg_pipeline_) Log("the scene behind what is held is left to NVIDIA's runtime (the background shader).");
 
+    if (bg_pipeline_) mask |= 0x20;
+    if (cancel.load(std::memory_order_acquire)) return false;
+
     // Depth24 unpack shader
-    Microsoft::WRL::ComPtr<ID3DBlob> depth_code, depth_blob;
+    Microsoft::WRL::ComPtr<ID3DBlob> depth_blob;
     D3D12_DESCRIPTOR_RANGE depth_ranges[2]{};
     depth_ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
     depth_ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1};
     parameters[0].Constants = {0, 0, 2};
     parameters[1].DescriptorTable = {2, depth_ranges};
-    if (SUCCEEDED(compile(kDepthShader, sizeof(kDepthShader) - 1, "framewarp_depth24", nullptr, nullptr, "main",
-                          "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &depth_code, &errors)) &&
-        SUCCEEDED(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &depth_blob, &errors)) &&
+    if (SUCCEEDED(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &depth_blob, &errors)) &&
         SUCCEEDED(device_->CreateRootSignature(0, depth_blob->GetBufferPointer(), depth_blob->GetBufferSize(),
                                                IID_PPV_ARGS(&depth_root_)))) {
       D3D12_COMPUTE_PIPELINE_STATE_DESC dp{};
       dp.pRootSignature = depth_root_.Get();
-      dp.CS = {depth_code->GetBufferPointer(), depth_code->GetBufferSize()};
+      dp.CS = {g_fw_cs_depth24, sizeof(g_fw_cs_depth24)};
+      if (cancel.load(std::memory_order_acquire)) return false;
       if (FAILED(device_->CreateComputePipelineState(&dp, IID_PPV_ARGS(&depth_pipeline_)))) depth_root_.Reset();
     }
 
+    if (depth_pipeline_) mask |= 0x40;
+    if (cancel.load(std::memory_order_acquire)) return false;
+
     // Weapon layer shader
-    Microsoft::WRL::ComPtr<ID3DBlob> layer_code, layer_blob;
+    Microsoft::WRL::ComPtr<ID3DBlob> layer_blob;
     D3D12_DESCRIPTOR_RANGE layer_ranges[2]{};
     layer_ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 0, 0};
     layer_ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 5};
     parameters[0].Constants = {0, 0, 20};
     parameters[1].DescriptorTable = {2, layer_ranges};
-    if (SUCCEEDED(compile(kLayerShader, sizeof(kLayerShader) - 1, "framewarp_weapon_layer", nullptr, nullptr, "main",
-                          "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &layer_code, &errors)) &&
-        SUCCEEDED(serialize(&edge_desc, D3D_ROOT_SIGNATURE_VERSION_1, &layer_blob, &errors)) &&
+    if (SUCCEEDED(serialize(&edge_desc, D3D_ROOT_SIGNATURE_VERSION_1, &layer_blob, &errors)) &&
         SUCCEEDED(device_->CreateRootSignature(0, layer_blob->GetBufferPointer(), layer_blob->GetBufferSize(),
                                                IID_PPV_ARGS(&layer_root_)))) {
       D3D12_COMPUTE_PIPELINE_STATE_DESC lp{};
       lp.pRootSignature = layer_root_.Get();
-      lp.CS = {layer_code->GetBufferPointer(), layer_code->GetBufferSize()};
+      lp.CS = {g_fw_cs_weapon_layer, sizeof(g_fw_cs_weapon_layer)};
+      if (cancel.load(std::memory_order_acquire)) return false;
       if (FAILED(device_->CreateComputePipelineState(&lp, IID_PPV_ARGS(&layer_pipeline_)))) layer_root_.Reset();
     }
 
-    Log(compose_pipeline_ ? "the HUD is found from the game's picture without it."
-                          : "the HUD is found from the game's picture without it (not under generated frames' HUD).");
-    return true;
+    if (layer_pipeline_) mask |= 0x80;
+    return !cancel.load(std::memory_order_acquire);
   }
 
   bool HudMask(ID3D12GraphicsCommandList* l, ID3D12Resource* scene, uint32_t slot) {
@@ -1678,7 +1351,6 @@ void main(uint3 id : SV_DispatchThreadID) {
 
   void Step(const char* name) {
     step_.store(name, std::memory_order_relaxed);
-    if (*name != 0 && warps_.load(std::memory_order_relaxed) < 2) Log((std::string("step: ") + name).c_str());
   }
 
   static void Log(const char* text) { fw::log::Printf(fw::log::Level::kInfo, "FrameWarp: %s", text); }
@@ -1740,7 +1412,7 @@ void main(uint3 id : SV_DispatchThreadID) {
   // Copies nvngx_latewarp.dll beside the shim as nvngx_latewarp_fw.dll (re-copied if source changed).
   std::wstring OwnCopy() const {
     std::error_code error;
-    const auto target = std::filesystem::path(shim_).parent_path() / L"nvngx_latewarp_fw.dll";
+    const auto target = std::filesystem::path(shim_path_).parent_path() / L"nvngx_latewarp_fw.dll";
     const auto source_size = std::filesystem::file_size(path_, error);
     if (error) return {};
     const auto source_time = std::filesystem::last_write_time(path_, error);
@@ -1755,8 +1427,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     return target.wstring();
   }
 
-  bool Start(ID3D12Device* device) {
-    const HMODULE shim = LoadLibraryW(shim_.c_str());
+  bool Start(ID3D12Device* device, const std::atomic_bool& cancel) {
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&identity_)))) return Fail("device identity");
+    const HMODULE shim = shim_ = LoadLibraryW(shim_path_.c_str());
+    if (cancel.load(std::memory_order_acquire)) return false;
     if (!shim) return Fail("fw_nvngx.dll did not load");
 
     const auto abi_fn = reinterpret_cast<ShimAbiVersion>(GetProcAddress(shim, "FwShim_AbiVersion"));
@@ -1767,50 +1441,40 @@ void main(uint3 id : SV_DispatchThreadID) {
     shutdown_ = reinterpret_cast<ShimShutdown>(GetProcAddress(shim, "FwShim_Shutdown"));
     shutdown_device_ = reinterpret_cast<ShimShutdownDevice>(GetProcAddress(shim, "FwShim_ShutdownDevice"));
     if (!abi_fn || !init || !create_ || !evaluate_ || !release_ || !shutdown_ || !shutdown_device_) {
-      FreeLibrary(shim);
-      create_ = nullptr;
-      evaluate_ = nullptr;
-      release_ = nullptr;
-      shutdown_ = nullptr;
-      shutdown_device_ = nullptr;
       return Fail("fw_nvngx.dll missing required exports");
     }
-    if (abi_fn() != 1) {
-      FreeLibrary(shim);
-      create_ = nullptr;
-      evaluate_ = nullptr;
-      release_ = nullptr;
-      shutdown_ = nullptr;
-      shutdown_device_ = nullptr;
-      return Fail("fw_nvngx.dll ABI version mismatch");
-    }
-
+    if (abi_fn() != 1) return Fail("fw_nvngx.dll ABI version mismatch");
+    if (cancel.load(std::memory_order_acquire)) return false;
     const std::wstring own = OwnCopy();
+    if (cancel.load(std::memory_order_acquire)) return false;
     if (own.empty()) return Fail("its own copy of nvngx_latewarp.dll could not be written");
     if (!fw::latewarp::SignedByNvidia(own)) return Fail("its own copy of nvngx_latewarp.dll is not NVIDIA's");
+    if (cancel.load(std::memory_order_acquire)) return false;
     const HMODULE snippet = LoadLibraryExW(own.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (!snippet) return Fail("nvngx_latewarp_fw.dll did not load");
     snippet_ = snippet;
 
+    if (cancel.load(std::memory_order_acquire)) return false;
     void* init_fn = GetProcAddress(snippet, "NVSDK_NGX_D3D12_Init_Ext");
     create_fn_ = GetProcAddress(snippet, "NVSDK_NGX_D3D12_CreateFeature");
     evaluate_fn_ = GetProcAddress(snippet, "NVSDK_NGX_D3D12_EvaluateFeature");
     release_fn_ = GetProcAddress(snippet, "NVSDK_NGX_D3D12_ReleaseFeature");
     shutdown_fn_ = GetProcAddress(snippet, "NVSDK_NGX_D3D12_Shutdown");
     shutdown1_fn_ = GetProcAddress(snippet, "NVSDK_NGX_D3D12_Shutdown1");
-    if (!init_fn || !create_fn_ || !evaluate_fn_ || !release_fn_) {
-      FreeLibrary(snippet);
-      snippet_ = nullptr;
+    if (!init_fn || !create_fn_ || !evaluate_fn_ || !release_fn_ || (!shutdown1_fn_ && !shutdown_fn_)) {
       return Fail("missing exports");
     }
     wchar_t temp[MAX_PATH]{};
     GetTempPathW(MAX_PATH, temp);
+    if (cancel.load(std::memory_order_acquire)) return false;
     const int r = init(init_fn, 0x1000000ull, temp, device, kSnippetSdk, nullptr);
     if (r != 1) {
       Set(State::kRefused, ("the runtime refused this GPU or driver (Init 0x" + Hex(r) + ").").c_str());
       return false;
     }
+    init_succeeded_ = true;
     device_ = device;
+    if (cancel.load(std::memory_order_acquire)) return false;
     if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)))) return Fail("fence");
     D3D12_HEAP_PROPERTIES upload{D3D12_HEAP_TYPE_UPLOAD};
     D3D12_RESOURCE_DESC bd{};
@@ -1820,6 +1484,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     bd.SampleDesc.Count = 1;
     bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     for (Slot& s : slots_) {
+      if (cancel.load(std::memory_order_acquire)) return false;
       if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&s.allocator))) ||
           FAILED(device->CreateCommittedResource(&upload, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ,
                                                  nullptr, IID_PPV_ARGS(&s.matrices))) ||
@@ -1827,12 +1492,12 @@ void main(uint3 id : SV_DispatchThreadID) {
         return Fail("command allocators");
       s.matrices->SetName(L"FrameWarp matrices");
     }
+    if (cancel.load(std::memory_order_acquire)) return false;
     if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slots_[0].allocator.Get(), nullptr,
                                          IID_PPV_ARGS(&list_))) ||
         FAILED(list_->Close()))
       return Fail("command list");
-    state_ = State::kReady;
-    Log("NVIDIA's runtime started for the game's device.");
+
     return true;
   }
 
@@ -1881,6 +1546,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     ui_.Reset();
     mask_tick_ = 0;
+    hud_established_ = false;
     if (SUCCEEDED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, kRead, nullptr, IID_PPV_ARGS(&ui_))))
       ui_->SetName(L"FrameWarp HUD found");
     layer_scene_.Reset();
@@ -1947,11 +1613,12 @@ void main(uint3 id : SV_DispatchThreadID) {
 
   NVSDK_NGX_Parameter* P() { return &params_; }
 
-  void ReleaseFeature() {
-    if (feature_ == nullptr) return;
-    release_(release_fn_, feature_);
+  bool ReleaseFeature() {
+    if (feature_ == nullptr) return true;
+    if (g_faulted.load() || g_process_terminating.load() || release_(release_fn_, feature_) != 1) return false;
     feature_ = nullptr;
     width_ = height_ = 0;
+    return true;
   }
 
   void Subrect(const char* key, uint32_t w, uint32_t h) {
@@ -2023,7 +1690,11 @@ void main(uint3 id : SV_DispatchThreadID) {
   std::mutex lock_;
   State state_ = State::kOff;
   bool located_ = false, format_said_ = false;
-  std::wstring path_, shim_;
+  std::wstring path_, shim_path_;
+  HMODULE shim_ = nullptr;
+  bool init_succeeded_ = false, hud_established_ = false;
+  double pictures_ms_ = 0, feature_ms_ = 0;
+  Microsoft::WRL::ComPtr<IUnknown> identity_;
   std::string version_, why_;
   ShimCreate create_ = nullptr;
   ShimEvaluate evaluate_ = nullptr;
