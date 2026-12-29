@@ -47,6 +47,7 @@ FrameWarpConfig LoadConfig(const std::filesystem::path& base_dir) {
   cfg.max_degrees = ClampInt(ReadInt(ini, kFw, L"MaxDegrees", 10), 1, 30);
   cfg.max_lead_ms = ClampInt(ReadInt(ini, kFw, L"MaxLeadMs", 20), 0, 200);
   cfg.keep_hud = ReadInt(ini, kFw, L"KeepHud", 1) != 0;
+  cfg.auto_hud_mask = ReadInt(ini, kFw, L"AutoHudMask", 0) != 0;
   cfg.view_model = ReadInt(ini, kFw, L"ViewModel", 0) != 0;
 
   const int default_near = cfg.view_model ? 60 : 75;

@@ -12,6 +12,7 @@ struct FrameWarpConfig {
   int max_degrees = 10;           // 1..30
   int max_lead_ms = 20;           // 0..200 (0 = unlimited)
   bool keep_hud = true;           // 0/1
+  bool auto_hud_mask = false;     // 0/1 (default 0: skip full-frame HUD diff in games without separate UI layer)
   int hold_near_cm = 75;          // 0..500 (60 if ViewModel=1 and HoldNearCm==0)
   int hold_grow_px = 2;           // 0..64
   bool third_person_hold = true;  // 0/1

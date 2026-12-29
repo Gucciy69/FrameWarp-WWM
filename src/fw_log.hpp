@@ -18,6 +18,7 @@ enum class Level : int {
 };
 
 void Configure(Level level, const std::filesystem::path& file_path);
+bool Enabled(Level level) noexcept;
 void Shutdown();
 void Write(Level level, const char* text);
 void Printf(Level level, const char* fmt, ...);

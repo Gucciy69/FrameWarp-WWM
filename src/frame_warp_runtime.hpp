@@ -141,6 +141,16 @@ struct Inputs {
   bool viewmodel_layer = false;
 };
 
+struct PipelineOptions {
+  bool auto_hud_mask = false;
+  bool keep_hud = true;
+  bool hold = true;
+  bool hold_moving = true;
+  bool debug = false;
+  bool background = false;
+  bool view_model = false;
+};
+
 struct WarmupTiming {
   double dispatched = 0, entered = 0, finished = 0;
   double locate_ms = -1, start_ms = -1, pso_ms = -1;
@@ -154,8 +164,9 @@ class Host {
   // Worker only. Locate takes its own lock. Publication is the caller's last operation.
   bool PrepareOnDevice(ID3D12Device* device, const std::wstring& runtime_path,
                        const std::filesystem::path& self_dir, const std::filesystem::path& exe_dir,
-                       const std::atomic_bool& cancel, WarmupTiming& timing) {
+                       const PipelineOptions& opts, const std::atomic_bool& cancel, WarmupTiming& timing) {
     if (!device || cancel.load(std::memory_order_acquire)) return false;
+    opts_ = opts;
     timing.stage = "locate";
     double begin = ClockMs();
     const auto result = Locate(runtime_path, self_dir, exe_dir, cancel);
@@ -372,7 +383,7 @@ class Host {
       hudless = in.scene;
       ui = ui_.Get();
       found_.fetch_add(1, std::memory_order_relaxed);
-    } else if (in.last_hud && in.last_ui != nullptr && MaskReady()) {
+    } else if (in.last_hud && in.last_ui != nullptr && ComputeReady()) {
       hudless =
           in.last_scene != nullptr && Compose(l, in.last_scene, slot_index, in.last_ui) ? scene_.Get() : colour_.Get();
       ui = in.last_ui;
@@ -623,38 +634,37 @@ class Host {
 
   bool MaskFail(const char* what) {
     mask_off_ = true;
-    Log((std::string("the HUD cannot be found from the game's picture without it (") + what +
-         "); it moves with the warp.")
+    Log((std::string("automatic HUD mask disabled (") + what +
+         "); hold, edges, and hole filling stay active.")
             .c_str());
     return false;
   }
 
-  bool MaskReady() const { return mask_pipeline_ != nullptr && !mask_off_; }
+  // Shared compute infrastructure (heap, counters, command list2) independent of automatic HUD diffing.
+  bool ComputeReady() const {
+    return mask_heap_ != nullptr && mask_counter_ != nullptr && mask_readback_ != nullptr && list2_ != nullptr;
+  }
+
+  // Automatic HUD diffing availability (only gates HudMask, never Hold / EdgeFix / Holes / Depth24).
+  bool HudMaskReady() const { return ComputeReady() && mask_pipeline_ != nullptr && !mask_off_; }
 
   bool BuildPipelines(const std::atomic_bool& cancel, uint8_t& mask) {
     if (cancel.load(std::memory_order_acquire)) return false;
     Microsoft::WRL::ComPtr<ID3DBlob> errors, blob;
-    D3D12_DESCRIPTOR_RANGE ranges[2]{};
-    ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0};
-    ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 2};
-    D3D12_ROOT_PARAMETER parameters[2]{};
-    parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    parameters[0].Constants = {0, 0, 4};
-    parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    parameters[1].DescriptorTable = {2, ranges};
-    D3D12_ROOT_SIGNATURE_DESC desc{2, parameters, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     auto serialize = reinterpret_cast<PFN_D3D12_SERIALIZE_ROOT_SIGNATURE>(
         GetProcAddress(GetModuleHandleW(L"d3d12.dll"), "D3D12SerializeRootSignature"));
-    if (serialize == nullptr || FAILED(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
-        FAILED(device_->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
-                                            IID_PPV_ARGS(&mask_root_))))
-      return MaskFail("root signature");
-    D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
-    pso.pRootSignature = mask_root_.Get();
-    pso.CS = {g_fw_cs_hud_mask, sizeof(g_fw_cs_hud_mask)};
+    if (serialize == nullptr) {
+      Log("D3D12SerializeRootSignature missing; compute passes unavailable.");
+      return false;
+    }
+
+    // 1. Shared compute infrastructure (descriptor heap + counter buffers + list2)
     D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSlots * kPerSlot,
                                     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
-    if (FAILED(device_->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&mask_heap_)))) return MaskFail("descriptor heap");
+    if (FAILED(device_->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&mask_heap_)))) {
+      Log("compute descriptor heap creation failed.");
+      return false;
+    }
     mask_increment_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     const auto buffer = [&](D3D12_HEAP_TYPE type, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state,
                             Microsoft::WRL::ComPtr<ID3D12Resource>& out) {
@@ -673,80 +683,114 @@ class Host {
     if (!buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST,
                 mask_counter_) ||
         !buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, mask_readback_) ||
-        FAILED(mask_readback_->Map(0, nullptr, &mask_mapped)) || FAILED(list_.As(&list2_)))
-      return MaskFail("counter");
+        FAILED(mask_readback_->Map(0, nullptr, &mask_mapped)) || FAILED(list_.As(&list2_))) {
+      Log("compute counter buffer creation failed.");
+      return false;
+    }
     mask_counts_ = static_cast<const volatile uint32_t*>(mask_mapped);
     if (cancel.load(std::memory_order_acquire)) return false;
-    if (FAILED(device_->CreateComputePipelineState(&pso, IID_PPV_ARGS(&mask_pipeline_)))) return MaskFail("pipeline");
 
-    if (mask_pipeline_) mask |= 0x01;
-    if (cancel.load(std::memory_order_acquire)) return false;
+    D3D12_ROOT_PARAMETER parameters[2]{};
+    parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    D3D12_ROOT_SIGNATURE_DESC desc{2, parameters, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
 
-    // Composition shader for generated frames
-    Microsoft::WRL::ComPtr<ID3DBlob> compose_blob;
-    D3D12_DESCRIPTOR_RANGE compose_ranges[2]{};
-    compose_ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0};
-    compose_ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 3};
-    parameters[0].Constants = {0, 0, 2};
-    parameters[1].DescriptorTable = {2, compose_ranges};
-    if (SUCCEEDED(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &compose_blob, &errors)) &&
-        SUCCEEDED(device_->CreateRootSignature(0, compose_blob->GetBufferPointer(), compose_blob->GetBufferSize(),
-                                               IID_PPV_ARGS(&compose_root_)))) {
-      D3D12_COMPUTE_PIPELINE_STATE_DESC compose{};
-      compose.pRootSignature = compose_root_.Get();
-      compose.CS = {g_fw_cs_hud_compose, sizeof(g_fw_cs_hud_compose)};
-      if (cancel.load(std::memory_order_acquire)) return false;
-      if (FAILED(device_->CreateComputePipelineState(&compose, IID_PPV_ARGS(&compose_pipeline_)))) compose_root_.Reset();
+    // 2. Automatic HUD mask shader (only built when AutoHudMask=1)
+    if (opts_.auto_hud_mask) {
+      D3D12_DESCRIPTOR_RANGE ranges[2]{};
+      ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0};
+      ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 2};
+      parameters[0].Constants = {0, 0, 4};
+      parameters[1].DescriptorTable = {2, ranges};
+      if (SUCCEEDED(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) &&
+          SUCCEEDED(device_->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                                 IID_PPV_ARGS(&mask_root_)))) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
+        pso.pRootSignature = mask_root_.Get();
+        pso.CS = {g_fw_cs_hud_mask, sizeof(g_fw_cs_hud_mask)};
+        if (cancel.load(std::memory_order_acquire)) return false;
+        if (FAILED(device_->CreateComputePipelineState(&pso, IID_PPV_ARGS(&mask_pipeline_)))) {
+          mask_root_.Reset();
+          MaskFail("hud_mask pipeline");
+        }
+      } else {
+        MaskFail("hud_mask root signature");
+      }
+      if (mask_pipeline_) mask |= 0x01;
+    } else {
+      mask_off_ = true;
     }
-
-    if (compose_pipeline_) mask |= 0x02;
     if (cancel.load(std::memory_order_acquire)) return false;
 
-    // Hold shader
-    Microsoft::WRL::ComPtr<ID3DBlob> hold_blob;
-    D3D12_DESCRIPTOR_RANGE hold_ranges[5]{};
-    hold_ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0};
-    hold_ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 2};
-    hold_ranges[2] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 2, 0, 7};  // motion vectors, at 15
-    hold_ranges[3] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 2, 0, 8};  // memory, at 16
-    hold_ranges[4] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 3, 0, 9};  // two pictures for colour, at 17 and 18
-    parameters[0].Constants = {0, 0, kHoldConstants};
-    parameters[1].DescriptorTable = {5, hold_ranges};
-    if (SUCCEEDED(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &hold_blob, &errors)) &&
-        SUCCEEDED(device_->CreateRootSignature(0, hold_blob->GetBufferPointer(), hold_blob->GetBufferSize(),
-                                               IID_PPV_ARGS(&hold_root_)))) {
-      D3D12_COMPUTE_PIPELINE_STATE_DESC hold{};
-      hold.pRootSignature = hold_root_.Get();
-      hold.CS = {g_fw_cs_hold, sizeof(g_fw_cs_hold)};
-      if (cancel.load(std::memory_order_acquire)) return false;
-      if (FAILED(device_->CreateComputePipelineState(&hold, IID_PPV_ARGS(&hold_pipeline_)))) hold_root_.Reset();
+    // 3. Composition shader for generated frames (needed when AutoHudMask=1 or KeepHud=1 for native UI layer)
+    if (opts_.auto_hud_mask || opts_.keep_hud) {
+      Microsoft::WRL::ComPtr<ID3DBlob> compose_blob;
+      D3D12_DESCRIPTOR_RANGE compose_ranges[2]{};
+      compose_ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0};
+      compose_ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 3};
+      parameters[0].Constants = {0, 0, 2};
+      parameters[1].DescriptorTable = {2, compose_ranges};
+      if (SUCCEEDED(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &compose_blob, &errors)) &&
+          SUCCEEDED(device_->CreateRootSignature(0, compose_blob->GetBufferPointer(), compose_blob->GetBufferSize(),
+                                                 IID_PPV_ARGS(&compose_root_)))) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC compose{};
+        compose.pRootSignature = compose_root_.Get();
+        compose.CS = {g_fw_cs_hud_compose, sizeof(g_fw_cs_hud_compose)};
+        if (cancel.load(std::memory_order_acquire)) return false;
+        if (FAILED(device_->CreateComputePipelineState(&compose, IID_PPV_ARGS(&compose_pipeline_))))
+          compose_root_.Reset();
+      }
+      if (compose_pipeline_) mask |= 0x02;
     }
-    if (!hold_pipeline_) Log("what is near cannot be held (the shader); it moves with the warp.");
-
-    if (hold_pipeline_) mask |= 0x04;
     if (cancel.load(std::memory_order_acquire)) return false;
 
-    // Debug tint shader
-    Microsoft::WRL::ComPtr<ID3DBlob> debug_blob;
-    D3D12_DESCRIPTOR_RANGE debug_ranges[2]{};
-    debug_ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0};
-    debug_ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 2};
-    parameters[0].Constants = {0, 0, 4};
-    parameters[1].DescriptorTable = {2, debug_ranges};
-    if (SUCCEEDED(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &debug_blob, &errors)) &&
-        SUCCEEDED(device_->CreateRootSignature(0, debug_blob->GetBufferPointer(), debug_blob->GetBufferSize(),
-                                               IID_PPV_ARGS(&debug_root_)))) {
-      D3D12_COMPUTE_PIPELINE_STATE_DESC dbg{};
-      dbg.pRootSignature = debug_root_.Get();
-      dbg.CS = {g_fw_cs_debug, sizeof(g_fw_cs_debug)};
-      if (cancel.load(std::memory_order_acquire)) return false;
-      if (FAILED(device_->CreateComputePipelineState(&dbg, IID_PPV_ARGS(&debug_pipeline_)))) debug_root_.Reset();
+    // 4. Hold shader (only built when near/third-person/moving hold is enabled)
+    if (opts_.hold) {
+      Microsoft::WRL::ComPtr<ID3DBlob> hold_blob;
+      D3D12_DESCRIPTOR_RANGE hold_ranges[5]{};
+      hold_ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0};
+      hold_ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 2};
+      hold_ranges[2] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 2, 0, 7};  // motion vectors, at 15
+      hold_ranges[3] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 2, 0, 8};  // memory, at 16
+      hold_ranges[4] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 3, 0, 9};  // two pictures for colour, at 17 and 18
+      parameters[0].Constants = {0, 0, kHoldConstants};
+      parameters[1].DescriptorTable = {5, hold_ranges};
+      if (SUCCEEDED(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &hold_blob, &errors)) &&
+          SUCCEEDED(device_->CreateRootSignature(0, hold_blob->GetBufferPointer(), hold_blob->GetBufferSize(),
+                                                 IID_PPV_ARGS(&hold_root_)))) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC hold{};
+        hold.pRootSignature = hold_root_.Get();
+        hold.CS = {g_fw_cs_hold, sizeof(g_fw_cs_hold)};
+        if (cancel.load(std::memory_order_acquire)) return false;
+        if (FAILED(device_->CreateComputePipelineState(&hold, IID_PPV_ARGS(&hold_pipeline_)))) hold_root_.Reset();
+      }
+      if (!hold_pipeline_) Log("what is near cannot be held (the shader); it moves with the warp.");
+      if (hold_pipeline_) mask |= 0x04;
     }
-
-    if (debug_pipeline_) mask |= 0x08;
     if (cancel.load(std::memory_order_acquire)) return false;
 
-    // EdgeFix shader (with static linear sampler)
+    // 5. Debug tint shader (only built when Debug=1)
+    if (opts_.debug) {
+      Microsoft::WRL::ComPtr<ID3DBlob> debug_blob;
+      D3D12_DESCRIPTOR_RANGE debug_ranges[2]{};
+      debug_ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0};
+      debug_ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 2};
+      parameters[0].Constants = {0, 0, 4};
+      parameters[1].DescriptorTable = {2, debug_ranges};
+      if (SUCCEEDED(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &debug_blob, &errors)) &&
+          SUCCEEDED(device_->CreateRootSignature(0, debug_blob->GetBufferPointer(), debug_blob->GetBufferSize(),
+                                                 IID_PPV_ARGS(&debug_root_)))) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC dbg{};
+        dbg.pRootSignature = debug_root_.Get();
+        dbg.CS = {g_fw_cs_debug, sizeof(g_fw_cs_debug)};
+        if (cancel.load(std::memory_order_acquire)) return false;
+        if (FAILED(device_->CreateComputePipelineState(&dbg, IID_PPV_ARGS(&debug_pipeline_)))) debug_root_.Reset();
+      }
+      if (debug_pipeline_) mask |= 0x08;
+    }
+    if (cancel.load(std::memory_order_acquire)) return false;
+
+    // 6. EdgeFix & Holes shader (always built)
     Microsoft::WRL::ComPtr<ID3DBlob> edge_blob;
     D3D12_DESCRIPTOR_RANGE edge_ranges[2]{};
     edge_ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 10, 0, 0, 0};
@@ -769,32 +813,32 @@ class Host {
       if (FAILED(device_->CreateComputePipelineState(&edge, IID_PPV_ARGS(&edge_pipeline_)))) edge_root_.Reset();
     }
     if (!edge_pipeline_) Log("the picture's edges are left to NVIDIA's runtime (the edge shader).");
-
     if (edge_pipeline_) mask |= 0x10;
     if (cancel.load(std::memory_order_acquire)) return false;
 
-    // Background buffer shader
-    Microsoft::WRL::ComPtr<ID3DBlob> bg_blob;
-    D3D12_DESCRIPTOR_RANGE bg_ranges[2]{};
-    bg_ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 0, 0};
-    bg_ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 5};
-    parameters[0].Constants = {0, 0, 24};
-    parameters[1].DescriptorTable = {2, bg_ranges};
-    if (SUCCEEDED(serialize(&edge_desc, D3D_ROOT_SIGNATURE_VERSION_1, &bg_blob, &errors)) &&
-        SUCCEEDED(device_->CreateRootSignature(0, bg_blob->GetBufferPointer(), bg_blob->GetBufferSize(),
-                                               IID_PPV_ARGS(&bg_root_)))) {
-      D3D12_COMPUTE_PIPELINE_STATE_DESC bp{};
-      bp.pRootSignature = bg_root_.Get();
-      bp.CS = {g_fw_cs_background, sizeof(g_fw_cs_background)};
-      if (cancel.load(std::memory_order_acquire)) return false;
-      if (FAILED(device_->CreateComputePipelineState(&bp, IID_PPV_ARGS(&bg_pipeline_)))) bg_root_.Reset();
+    // 7. Background buffer shader (only built when Background=1)
+    if (opts_.background) {
+      Microsoft::WRL::ComPtr<ID3DBlob> bg_blob;
+      D3D12_DESCRIPTOR_RANGE bg_ranges[2]{};
+      bg_ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 0, 0};
+      bg_ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 5};
+      parameters[0].Constants = {0, 0, 24};
+      parameters[1].DescriptorTable = {2, bg_ranges};
+      if (SUCCEEDED(serialize(&edge_desc, D3D_ROOT_SIGNATURE_VERSION_1, &bg_blob, &errors)) &&
+          SUCCEEDED(device_->CreateRootSignature(0, bg_blob->GetBufferPointer(), bg_blob->GetBufferSize(),
+                                                 IID_PPV_ARGS(&bg_root_)))) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC bp{};
+        bp.pRootSignature = bg_root_.Get();
+        bp.CS = {g_fw_cs_background, sizeof(g_fw_cs_background)};
+        if (cancel.load(std::memory_order_acquire)) return false;
+        if (FAILED(device_->CreateComputePipelineState(&bp, IID_PPV_ARGS(&bg_pipeline_)))) bg_root_.Reset();
+      }
+      if (!bg_pipeline_) Log("the scene behind what is held is left to NVIDIA's runtime (the background shader).");
+      if (bg_pipeline_) mask |= 0x20;
     }
-    if (!bg_pipeline_) Log("the scene behind what is held is left to NVIDIA's runtime (the background shader).");
-
-    if (bg_pipeline_) mask |= 0x20;
     if (cancel.load(std::memory_order_acquire)) return false;
 
-    // Depth24 unpack shader
+    // 8. Depth24 unpack shader (always built - tiny & fast)
     Microsoft::WRL::ComPtr<ID3DBlob> depth_blob;
     D3D12_DESCRIPTOR_RANGE depth_ranges[2]{};
     depth_ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
@@ -810,36 +854,36 @@ class Host {
       if (cancel.load(std::memory_order_acquire)) return false;
       if (FAILED(device_->CreateComputePipelineState(&dp, IID_PPV_ARGS(&depth_pipeline_)))) depth_root_.Reset();
     }
-
     if (depth_pipeline_) mask |= 0x40;
     if (cancel.load(std::memory_order_acquire)) return false;
 
-    // Weapon layer shader
-    Microsoft::WRL::ComPtr<ID3DBlob> layer_blob;
-    D3D12_DESCRIPTOR_RANGE layer_ranges[2]{};
-    layer_ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 0, 0};
-    layer_ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 5};
-    parameters[0].Constants = {0, 0, 20};
-    parameters[1].DescriptorTable = {2, layer_ranges};
-    if (SUCCEEDED(serialize(&edge_desc, D3D_ROOT_SIGNATURE_VERSION_1, &layer_blob, &errors)) &&
-        SUCCEEDED(device_->CreateRootSignature(0, layer_blob->GetBufferPointer(), layer_blob->GetBufferSize(),
-                                               IID_PPV_ARGS(&layer_root_)))) {
-      D3D12_COMPUTE_PIPELINE_STATE_DESC lp{};
-      lp.pRootSignature = layer_root_.Get();
-      lp.CS = {g_fw_cs_weapon_layer, sizeof(g_fw_cs_weapon_layer)};
-      if (cancel.load(std::memory_order_acquire)) return false;
-      if (FAILED(device_->CreateComputePipelineState(&lp, IID_PPV_ARGS(&layer_pipeline_)))) layer_root_.Reset();
+    // 9. Weapon layer shader (only built when ViewModel=1)
+    if (opts_.view_model) {
+      Microsoft::WRL::ComPtr<ID3DBlob> layer_blob;
+      D3D12_DESCRIPTOR_RANGE layer_ranges[2]{};
+      layer_ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 0, 0};
+      layer_ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 5};
+      parameters[0].Constants = {0, 0, 20};
+      parameters[1].DescriptorTable = {2, layer_ranges};
+      if (SUCCEEDED(serialize(&edge_desc, D3D_ROOT_SIGNATURE_VERSION_1, &layer_blob, &errors)) &&
+          SUCCEEDED(device_->CreateRootSignature(0, layer_blob->GetBufferPointer(), layer_blob->GetBufferSize(),
+                                                 IID_PPV_ARGS(&layer_root_)))) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC lp{};
+        lp.pRootSignature = layer_root_.Get();
+        lp.CS = {g_fw_cs_weapon_layer, sizeof(g_fw_cs_weapon_layer)};
+        if (cancel.load(std::memory_order_acquire)) return false;
+        if (FAILED(device_->CreateComputePipelineState(&lp, IID_PPV_ARGS(&layer_pipeline_)))) layer_root_.Reset();
+      }
+      if (layer_pipeline_) mask |= 0x80;
     }
 
-    if (layer_pipeline_) mask |= 0x80;
     return !cancel.load(std::memory_order_acquire);
   }
 
   bool HudMask(ID3D12GraphicsCommandList* l, ID3D12Resource* scene, uint32_t slot) {
-    if (mask_off_ || !ui_ || !MaskReady()) return false;
+    if (!HudMaskReady() || !ui_ || !hud_history_) return false;
     const D3D12_RESOURCE_DESC sd = scene->GetDesc(), bd = colour_->GetDesc();
     if (sd.Width != bd.Width || sd.Height != bd.Height) return false;
-    if (!hud_history_) return false;
     auto cpu = mask_heap_->GetCPUDescriptorHandleForHeapStart();
     auto gpu = mask_heap_->GetGPUDescriptorHandleForHeapStart();
     cpu.ptr += (static_cast<SIZE_T>(slot) * kPerSlot + kMaskAt) * mask_increment_;
@@ -895,7 +939,7 @@ class Host {
 
   bool Compose(ID3D12GraphicsCommandList* l, ID3D12Resource* scene, uint32_t slot, ID3D12Resource* alpha = nullptr) {
     if (alpha == nullptr) alpha = ui_.Get();
-    if (!compose_pipeline_ || alpha == nullptr || !scene_) return false;
+    if (!ComputeReady() || !compose_pipeline_ || alpha == nullptr || !scene_) return false;
     const D3D12_RESOURCE_DESC sd = scene->GetDesc(), bd = colour_->GetDesc();
     if (sd.Width != bd.Width || sd.Height != bd.Height) return false;
     auto cpu = mask_heap_->GetCPUDescriptorHandleForHeapStart();
@@ -930,7 +974,7 @@ class Host {
   }
 
   bool Hold(ID3D12GraphicsCommandList* l, const Inputs& in, uint32_t slot) {
-    if (!nowarp_ || !MaskReady() || !hold_pipeline_) return false;
+    if (!nowarp_ || !ComputeReady() || !hold_pipeline_) return false;
     const D3D12_RESOURCE_DESC dd = in.depth->GetDesc();
     const DXGI_FORMAT format = dd.Format == DXGI_FORMAT_R32_TYPELESS || dd.Format == DXGI_FORMAT_D32_FLOAT
                                    ? DXGI_FORMAT_R32_FLOAT
@@ -1037,7 +1081,7 @@ class Host {
 
   bool Layer(ID3D12GraphicsCommandList* l, const Inputs& in, ID3D12Resource* scene, ID3D12Resource* ui,
              uint32_t slot) {
-    if (!layer_pipeline_ || !layer_scene_ || !layer_ui_ || !nowarp_) return false;
+    if (!ComputeReady() || !layer_pipeline_ || !layer_scene_ || !layer_ui_ || !nowarp_) return false;
     float to_newer[32]{};
     bool newer = false;
     if (in.newer != nullptr) {
@@ -1091,7 +1135,7 @@ class Host {
   }
 
   bool DepthAsFloat(ID3D12GraphicsCommandList* l, ID3D12Resource* bits, uint32_t slot) {
-    if (!MaskReady() || !depth_pipeline_) return false;
+    if (!ComputeReady() || !depth_pipeline_) return false;
     const D3D12_RESOURCE_DESC bd = bits->GetDesc();
     if (depth_float_) {
       const D3D12_RESOURCE_DESC fd = depth_float_->GetDesc();
@@ -1154,7 +1198,7 @@ class Host {
 
   void EdgeFix(ID3D12GraphicsCommandList* l, const Inputs& in, ID3D12Resource* source, ID3D12Resource* ui,
                const float* to_drawn, uint32_t slot) {
-    if (!MaskReady() || !edge_pipeline_) return;
+    if (!ComputeReady() || !edge_pipeline_) return;
     const auto fits = [&](ID3D12Resource* r) {
       if (r == nullptr) return false;
       const D3D12_RESOURCE_DESC d = r->GetDesc();
@@ -1246,7 +1290,7 @@ class Host {
   }
 
   bool KeepBackground(ID3D12GraphicsCommandList* l, const Inputs& in, uint32_t slot) {
-    if (!bg_pipeline_ || !nowarp_ || in.bg_scene == nullptr) return false;
+    if (!ComputeReady() || !bg_pipeline_ || !nowarp_ || in.bg_scene == nullptr) return false;
     for (int i = 0; i < 2; ++i)
       if (!bg_colour_[i] || !bg_depth_[i]) return false;
     const D3D12_RESOURCE_DESC sd = in.bg_scene->GetDesc(), dd = in.depth->GetDesc();
@@ -1303,7 +1347,9 @@ class Host {
   }
 
   void Tint(ID3D12GraphicsCommandList* l, bool held, bool hud, uint32_t slot) {
-    if (!MaskReady() || !debug_pipeline_ || !nowarp_ || !ui_) return;
+    const bool show_held = held && nowarp_;
+    const bool show_hud = hud && ui_;
+    if (!ComputeReady() || !debug_pipeline_ || (!show_held && !show_hud)) return;
     auto cpu = mask_heap_->GetCPUDescriptorHandleForHeapStart();
     auto gpu = mask_heap_->GetGPUDescriptorHandleForHeapStart();
     cpu.ptr += (static_cast<SIZE_T>(slot) * kPerSlot + 12) * mask_increment_;
@@ -1313,10 +1359,10 @@ class Host {
     srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     srv.Texture2D.MipLevels = 1;
     srv.Format = DXGI_FORMAT_R8_UNORM;
-    device_->CreateShaderResourceView(nowarp_.Get(), &srv, cpu);
+    device_->CreateShaderResourceView(show_held ? nowarp_.Get() : nullptr, &srv, cpu);
     cpu.ptr += mask_increment_;
-    srv.Format = Typed(ui_->GetDesc().Format);
-    device_->CreateShaderResourceView(ui_.Get(), &srv, cpu);
+    srv.Format = show_hud ? Typed(ui_->GetDesc().Format) : Typed(output_->GetDesc().Format);
+    device_->CreateShaderResourceView(show_hud ? ui_.Get() : nullptr, &srv, cpu);
     cpu.ptr += mask_increment_;
     D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
     uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
@@ -1330,7 +1376,7 @@ class Host {
     l->SetDescriptorHeaps(1, heaps);
     l->SetComputeRootSignature(debug_root_.Get());
     l->SetPipelineState(debug_pipeline_.Get());
-    const uint32_t constants[4] = {width_, height_, held ? 1u : 0u, hud ? 1u : 0u};
+    const uint32_t constants[4] = {width_, height_, show_held ? 1u : 0u, show_hud ? 1u : 0u};
     l->SetComputeRoot32BitConstants(0, 4, constants, 0);
     l->SetComputeRootDescriptorTable(1, gpu);
     l->Dispatch((width_ + 7) / 8, (height_ + 7) / 8, 1);
@@ -1547,18 +1593,23 @@ class Host {
     ui_.Reset();
     mask_tick_ = 0;
     hud_established_ = false;
-    if (SUCCEEDED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, kRead, nullptr, IID_PPV_ARGS(&ui_))))
-      ui_->SetName(L"FrameWarp HUD found");
+    if (opts_.auto_hud_mask) {
+      if (SUCCEEDED(
+              device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, kRead, nullptr, IID_PPV_ARGS(&ui_))))
+        ui_->SetName(L"FrameWarp HUD found");
+    }
     layer_scene_.Reset();
     layer_ui_.Reset();
-    if (SUCCEEDED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, kRead, nullptr,
-                                                   IID_PPV_ARGS(&layer_scene_))))
-      layer_scene_->SetName(L"FrameWarp scene behind weapon");
-    if (SUCCEEDED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, kRead, nullptr,
-                                                   IID_PPV_ARGS(&layer_ui_))))
-      layer_ui_->SetName(L"FrameWarp weapon and HUD layer");
+    if (opts_.view_model) {
+      if (SUCCEEDED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, kRead, nullptr,
+                                                     IID_PPV_ARGS(&layer_scene_))))
+        layer_scene_->SetName(L"FrameWarp scene behind weapon");
+      if (SUCCEEDED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, kRead, nullptr,
+                                                     IID_PPV_ARGS(&layer_ui_))))
+        layer_ui_->SetName(L"FrameWarp weapon and HUD layer");
+    }
     hud_history_.Reset();
-    {
+    if (opts_.auto_hud_mask) {
       D3D12_RESOURCE_DESC hd = d;
       hd.Format = DXGI_FORMAT_R32_FLOAT;
       hd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -1568,17 +1619,21 @@ class Host {
         hud_history_->SetName(L"FrameWarp HUD history");
     }
     scene_.Reset();
-    if (SUCCEEDED(
-            device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, kRead, nullptr, IID_PPV_ARGS(&scene_))))
-      scene_->SetName(L"FrameWarp scene under HUD");
+    if (opts_.auto_hud_mask || opts_.keep_hud) {
+      if (SUCCEEDED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, kRead, nullptr,
+                                                     IID_PPV_ARGS(&scene_))))
+        scene_->SetName(L"FrameWarp scene under HUD");
+    }
     nowarp_.Reset();
-    D3D12_RESOURCE_DESC m = d;
-    m.Format = DXGI_FORMAT_R8_UNORM;
-    if (SUCCEEDED(
-            device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &m, kRead, nullptr, IID_PPV_ARGS(&nowarp_))))
-      nowarp_->SetName(L"FrameWarp hold mask");
+    if (opts_.hold) {
+      D3D12_RESOURCE_DESC m = d;
+      m.Format = DXGI_FORMAT_R8_UNORM;
+      if (SUCCEEDED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &m, kRead, nullptr,
+                                                     IID_PPV_ARGS(&nowarp_))))
+        nowarp_->SetName(L"FrameWarp hold mask");
+    }
     memory_.Reset();
-    {
+    if (opts_.hold && opts_.hold_moving) {
       D3D12_RESOURCE_DESC md = d;
       md.Format = DXGI_FORMAT_R32_FLOAT;
       md.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -1588,7 +1643,7 @@ class Host {
         memory_->SetName(L"FrameWarp motion hold memory");
     }
     ResetBackground();
-    {
+    if (opts_.background) {
       D3D12_RESOURCE_DESC cd = d;
       D3D12_RESOURCE_DESC zd = d;
       zd.Format = DXGI_FORMAT_R32_FLOAT;
@@ -1758,6 +1813,7 @@ class Host {
   UINT mask_increment_ = 0;
   uint64_t mask_tick_ = 0, mask_samples_ = 0;
   int strikes_ = 0;
+  PipelineOptions opts_{};
   bool mask_off_ = false;
   std::atomic<uint32_t> share_permille_{0};
   std::atomic<const char*> step_{""};

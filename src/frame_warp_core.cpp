@@ -612,8 +612,16 @@ bool Prepare(Control& c) noexcept {
     if (g_slot.cancel.load() || g_callbacks.Closed()) return false;
     c.timing.stage = "host";
     c.host = new runtime::Host;
+    runtime::PipelineOptions opts{};
+    opts.auto_hud_mask = g_config.keep_hud && g_config.auto_hud_mask;
+    opts.keep_hud = g_config.keep_hud;
+    opts.hold = g_config.hold_near_cm > 0 || g_config.view_model || g_config.third_person_hold || g_config.hold_moving;
+    opts.hold_moving = g_config.hold_moving;
+    opts.debug = g_config.debug;
+    opts.background = g_config.background && opts.hold;
+    opts.view_model = g_config.view_model;
     const bool prepared = c.host->PrepareOnDevice(device.Get(), g_config.runtime_path, GetSelfDirectory(),
-                                                 GetExeDirectory(), g_slot.cancel, c.timing);
+                                                 GetExeDirectory(), opts, g_slot.cancel, c.timing);
     if (g_faulted.load() || g_process_terminating.load()) return false;
     if (FAILED(device->GetDeviceRemovedReason())) {
       c.timing.stage = "device_removed";
@@ -885,14 +893,14 @@ void InitCore(HMODULE self_module) {
 
     fw::log::Printf(
         fw::log::Level::kInfo,
-        "FrameWarp: initialized (ini=%ls, enabled=%d, MaxDegrees=%d, MaxLeadMs=%d, KeepHud=%d, HoldNearCm=%d, "
-        "HoldGrowPx=%d, ThirdPersonHold=%d, HoldMoving=%d, ThirdPersonLeadMs=%d, Holes=%d, GeneratedMouseOnly=%d, "
-        "ViewModel=%d, Background=%d, Debug=%d, TraceCsv=%d)",
+        "FrameWarp: initialized (ini=%ls, enabled=%d, MaxDegrees=%d, MaxLeadMs=%d, KeepHud=%d, AutoHudMask=%d, "
+        "HoldNearCm=%d, HoldGrowPx=%d, ThirdPersonHold=%d, HoldMoving=%d, ThirdPersonLeadMs=%d, Holes=%d, "
+        "GeneratedMouseOnly=%d, ViewModel=%d, Background=%d, Debug=%d, TraceCsv=%d)",
         g_config.source_ini.empty() ? L"<defaults>" : g_config.source_ini.c_str(), g_config.enabled ? 1 : 0,
-        g_config.max_degrees, g_config.max_lead_ms, g_config.keep_hud ? 1 : 0, near_cm, g_config.hold_grow_px,
-        g_config.third_person_hold ? 1 : 0, g_config.hold_moving ? 1 : 0, g_config.third_person_lead_ms,
-        g_config.holes ? 1 : 0, g_config.generated_mouse_only ? 1 : 0, g_config.view_model ? 1 : 0,
-        g_config.background ? 1 : 0, g_config.debug ? 1 : 0, g_config.trace_csv ? 1 : 0);
+        g_config.max_degrees, g_config.max_lead_ms, g_config.keep_hud ? 1 : 0, g_config.auto_hud_mask ? 1 : 0,
+        near_cm, g_config.hold_grow_px, g_config.third_person_hold ? 1 : 0, g_config.hold_moving ? 1 : 0,
+        g_config.third_person_lead_ms, g_config.holes ? 1 : 0, g_config.generated_mouse_only ? 1 : 0,
+        g_config.view_model ? 1 : 0, g_config.background ? 1 : 0, g_config.debug ? 1 : 0, g_config.trace_csv ? 1 : 0);
   });
 }
 
@@ -1450,7 +1458,8 @@ void OnPresent(ID3D12CommandQueue* queue, IDXGISwapChain* swapchain, HWND hwnd) 
     if (f == nullptr || f->reset || holder(id) == nullptr || now - g_latest_tick > 500 ||
         (generated.count != 0 && (before == nullptr || holder(id - 1) == nullptr))) {
       c.no_frame.fetch_add(1, std::memory_order_relaxed);
-      record.outcome = now - g_latest_tick > 500 ? Outcome::kNone : Outcome::kFailed;
+      // Menus, cutscenes, and scene transitions omit 3D camera constants; do not penalize the 32-frame fault window.
+      record.outcome = Outcome::kNone;
       record.why = "no camera for it";
       return;
     }

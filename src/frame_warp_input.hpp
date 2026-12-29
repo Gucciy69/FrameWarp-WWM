@@ -267,11 +267,22 @@ inline BOOL WINAPI HookedRegister(PCRAWINPUTDEVICE devices, UINT count, UINT siz
       GiveBack("the game reads its raw input with GetRawInputBuffer");
       return done;
     }
-    static std::atomic<int> said{0};
-    if (said.fetch_add(1) < 30) {
-      HWND target = nullptr;
-      for (UINT i = 0; i < count && taking; ++i)
-        if (devices[i].usUsagePage == 1 && devices[i].usUsage == 2) target = devices[i].hwndTarget;
+    HWND target = nullptr;
+    for (UINT i = 0; i < count && taking; ++i)
+      if (devices[i].usUsagePage == 1 && devices[i].usUsage == 2) target = devices[i].hwndTarget;
+    const DWORD cur_flags = g_game_flags.load(std::memory_order_relaxed);
+    // Protected by g_registration lock held at function entry; update all fields unconditionally.
+    static bool has_logged = false;
+    static bool last_taking = false;
+    static HWND last_target = nullptr;
+    static DWORD last_flags = 0;
+    const bool changed = !has_logged || last_taking != taking || last_target != target || last_flags != cur_flags;
+    has_logged = true;
+    last_taking = taking;
+    last_target = target;
+    last_flags = cur_flags;
+    const fw::log::Level log_level = changed ? fw::log::Level::kInfo : fw::log::Level::kDebug;
+    if (fw::log::Enabled(log_level)) {
       char cls[96] = "none";
       if (target != nullptr) GetClassNameA(target, cls, sizeof(cls));
       HMODULE from = nullptr;
@@ -282,10 +293,10 @@ inline BOOL WINAPI HookedRegister(PCRAWINPUTDEVICE devices, UINT count, UINT siz
       const char* base = std::strrchr(module, '\\');
       char text[480];
       std::snprintf(text, sizeof(text), "%s %s the mouse's raw input (flags 0x%lX, window %p \"%s\", thread %lu)%s",
-                    base != nullptr ? base + 1 : module, taking ? "registered for" : "let go of", g_game_flags.load(),
+                    base != nullptr ? base + 1 : module, taking ? "registered for" : "let go of", cur_flags,
                     static_cast<void*>(target), cls, GetCurrentThreadId(),
                     taking ? "; reports arrive at Frame Warp first, then go to each window registered." : ".");
-      Log(fw::log::Level::kInfo, text);
+      Log(log_level, text);
     }
   }
   return done;

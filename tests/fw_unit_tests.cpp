@@ -146,6 +146,7 @@ int main() {
   assert(cfg.hold_near_cm == 75);
   assert(cfg.hold_grow_px == 2);
   assert(cfg.keep_hud == true);
+  assert(cfg.auto_hud_mask == false);  // defaults to 0 when omitted
   assert(cfg.third_person_hold == true);
   assert(cfg.hold_moving == true);
   assert(cfg.holes == true);
@@ -155,6 +156,14 @@ int main() {
   assert(cfg.runtime_path == L"C:\\test\\nvngx_latewarp.dll");
   assert(cfg.log_level == 2);
   assert(cfg.summary_interval_ms == 5000);
+
+  // Verify explicit AutoHudMask=1 parsing
+  {
+    std::ofstream out(temp_dir / L"FrameWarp.ini", std::ios::binary | std::ios::trunc);
+    out << "[FrameWarp]\nAutoHudMask=1\n";
+  }
+  const auto cfg2 = fw::LoadConfig(temp_dir);
+  assert(cfg2.auto_hud_mask == true);
   std::filesystem::remove_all(temp_dir);
 
   // 2. Test FrameWarp math sanity (identity axes, turned angle)

@@ -28,11 +28,17 @@
 * **零 ReShade 依赖、无内置调参面板、纯 INI 配置**（仅 `dxgi.dll` + `FrameWarp.ini` 两个文件）。
 * **直接调用游戏目录自带的官方签名 `Streamline\nvngx_latewarp.dll`**（不分发任何 NVIDIA 闭源二进制，并自动校验 `NVIDIA Corporation` 数字签名与独立隔离加载）。
 * **与 `dlssg_for_sm86`（`version.dll` + XeSS-FG 4X）正交共存**：只读观察 Streamline 相机/深度/运动矢量与 NGX 帧生成评估，不修改任何帧生成参数、不触发 `foreign_fg_mod`，实机测试中 4X 生成帧匹配率达 **100%**。
-* **完整沿用 `MFGAdaUnlock-RenoDx` 的 `[FrameWarp]` 16 项参数体系**，并针对第三人称镜头、边缘/空洞修补、外部 Overlay（RTSS / Steam / NVIDIA App）串联、GPU 等待超时防 TDR 及安全退出做了专项加固。
+* **完整沿用 `MFGAdaUnlock-RenoDx` 的 `[FrameWarp]` 核心参数体系**，并针对《燕云十六声》新增 `AutoHudMask` 解耦开关、第三人称镜头/边缘/空洞修补、外部 Overlay（RTSS / Steam / NVIDIA App）串联、GPU 等待超时防 TDR 及安全退出等专项加固。
 
 ---
 
 ## 版本更新记录
+
+### v1.1.1（《燕云十六声》专项画质、显存与流畅度优化）
+* **解耦共享计算管线与 HUD 自动检测，新增 `AutoHudMask=0`**：彻底修复《燕云十六声》因 `backbuffer` 与 `hudless` 全屏后处理差异触发 HUD 自动检测（超过 50% 像素不同）关闭时，连带把主角防扭曲（`Hold`）、前后帧深度补洞（`Holes`）与屏幕边缘修补（`EdgeFix`）一并停用的问题；默认关闭不适用于燕云的自动 HUD 差分掩码（`AutoHudMask=0`），同时保留原生 `UIColorAndAlpha` 兼容。
+* **菜单 / 地图 / 过场零惩罚恢复**：打开菜单、地图或过场动画期间引擎暂停提交 3D 相机矩阵时，不再计入 32 帧失败滑窗触发 1 秒故障暂停，切回战斗画面后立即 0 ms 恢复 Frame Warp。
+* **按需构建 PSO 与 2K 中间纹理，显著省显存**：根据 `FrameWarp.ini` 开关仅创建启用的 Compute PSO 与全分辨率中间纹理，默认跳过 `hud_mask` / `debug` / `background` / `weapon_layer` 及其 2K 纹理分配，在 2560×1440 分辨率下为 8GB 显存显卡（如 RTX 4060 Laptop）节省 100 MB+ 显存并缩短预热时间。
+* **鼠标 Raw Input 注册日志去重**：按 `(状态, 目标窗口, flags)` 精确去重，反复切出/收回鼠标不再重复输出 `INFO` 日志，并在默认日志级别下跳过重复路径中的冗余 Win32 查询。
 
 ### v1.1.0（彻底消除进游戏 1~3 秒冻结卡顿）
 * **离线 `fxc.exe` 预编译全部 8 个 HLSL 计算着色器**：将原先在渲染主线程中同步执行、耗时约 **2.5~2.9 秒**的 `D3DCompile` 全部移至构建期离线编译为静态 DXBC 字节码，彻底移除运行时 `d3dcompiler_47.dll` 依赖。
@@ -46,15 +52,16 @@
 
 ## 实机测试数据（《燕云十六声》）
 
-测试环境：`RTX 4060 Laptop` / `2560×1440` / `Win11 26300` / `dlssg_for_sm86 v0.4.3-bugfix2`（`Engine=XeSS`, `MaxGeneratedFrames=3` 即 4X, `Mode=Performance`, `FlowResolution=Coarse`）+ 本插件（`ThirdPersonLeadMs=8` 默认基准）：
+测试环境：`RTX 4060 Laptop` / `2560×1440` / `Win11 26300` / `dlssg_for_sm86 v0.4.3-bugfix2`（`Engine=XeSS`, `MaxGeneratedFrames=3` 即 4X, `Mode=Performance`, `FlowResolution=Coarse`）+ 本插件（`ThirdPersonLeadMs=10`）：
 
-| 实测指标（13,102 帧加权统计） | 结果 |
+| 实测指标 | 结果 |
 | :--- | :--- |
+| 进游戏首次预热派发（渲染线程） | **`0.029 ms`**（v1.0.0 同步编译冻结约 `2,750 ms` → 降幅 **99.7%+**） |
+| 首次 Warp 提交总耗时 | **`6.35 ms`**（后台全异步预热 8 个离线 DXBC 着色器） |
 | 4X 生成帧识别匹配率 | **100.0%**（如 10 秒区间 4036 帧含 3027 生成帧，`evaluations matched 3027`） |
 | 相机矩阵校验精度 | `60/30` 满分，平均重投影误差 `0.1 ~ 0.6 px` |
-| 原始视角延迟（相机采样 → 上屏） | 平均 **`19.5 ms`**（高负载段 `23 ~ 34 ms`） |
-| Frame Warp 实际追回延迟 | 平均 **`-7.5 ms`**（高负载段顶格 **`-8.0 ms`**） |
-| 开启后实际有效视角延迟 | **`12.0 ms`**（流畅段低至 **`8.8 ms`**，总视角延迟降低约 **38.5%**） |
+| 原始视角延迟（相机采样 → 上屏） | 平均 **`16.5 ~ 19.5 ms`**（高负载段 `23 ~ 34 ms`） |
+| 开启后实际有效视角延迟（`ThirdPersonLeadMs=10`） | 平均 **`8.0 ms`**（流畅段低至 **`6.1 ms`**，总视角延迟降低约 **51.5%**） |
 | 稳定性与冲突 | `FrameWarp.log` **0 ERROR**、`busy 0`、`copies failed 0`，`dlssg_sm86.log` 无冲突告警 |
 
 ---
@@ -80,6 +87,7 @@ Enabled=1
 MaxDegrees=10
 MaxLeadMs=20
 KeepHud=1
+AutoHudMask=0
 HoldNearCm=75
 HoldGrowPx=2
 ThirdPersonHold=1
@@ -116,6 +124,7 @@ SummaryIntervalMs=10000
 | 参数 | 范围 / 默认值 | 详细作用与调整效果 |
 | :--- | :--- | :--- |
 | **`KeepHud`** | `0` / `1`（默认 `1`） | **务必保持 `1`**。不仅用于在游戏提供独立 UI 层时固定 HUD，更是 `HoldMoving` 利用燕云的 `hudless`（无 HUD 纯 3D 层）进行前景颜色边缘识别的前提条件；关闭会导致角色发丝/特效保护能力下降。 |
+| **`AutoHudMask`** | `0` / `1`（默认 `0`） | **《燕云十六声》强烈建议保持 `0`**。当游戏未提供独立 `UIColorAndAlpha` 层时，开启此项会通过对比 `backbuffer` 与 `hudless` 像素差异自动提取 HUD；由于《燕云十六声》两路存在全屏后处理差异（62%~88% 像素不同），自动提取会失效并徒增 2K 纹理显存占用。保持 `0` 即可在零额外显存开销下完整保留 `Hold` / `Holes` / `EdgeFix` 与原生 UI 层支持。 |
 | **`ThirdPersonHold`** | `0` / `1`（默认 `1`） | **《燕云十六声》必开**。自动识别镜头绕主角公转的距离，将主角本体写入 `NoWarpMask` 固定原位，防止转镜头时主角整个人被扭曲变形或与背景撕裂。 |
 | **`HoldMoving`** | `0` / `1`（默认 `1`） | **《燕云十六声》必开**。结合游戏的运动矢量（Motion Vectors）与 `hudless` 颜色块匹配，识别并保护跟随相机移动、但缺乏深度信息的细节（如武侠角色飘逸的头发丝、武器流光、衣袂边缘），避免它们在转镜头时“掉队”撕裂。 |
 | **`HoldGrowPx`** | `0..64`（默认 `2`） | 在被保护的主角/近景轮廓外额外向外扩展的保护像素宽度。<br>• **调高（如 `3 ~ 4`）**：若甩镜头时发现人物头发丝、武器发光边缘仍有轻微断裂，可稍微调大以包住边缘；<br>• **调低（如 `1`）**：若觉得人物四周紧贴着的一小圈背景跟着人物“发粘/发糊”，可调小到 `1`（设为 `0` 则不外扩）。 |
@@ -164,7 +173,8 @@ SummaryIntervalMs=10000
 * `src/dxgi.def` / `src/dxgi_thunks.asm` / `src/dxgi_proxy.*` — System32 `dxgi.dll` 20/20 透明导出转发层
 * `src/dxgi_hooks.*` — 原生 DXGI 工厂与 SwapChain vtable Detours（含主链筛选、Overlay 串联、ResizeBuffers 排空）
 * `src/streamline_ngx_hooks.*` — Streamline 与 `_nvngx.dll` 只读观察及四代无锁防重入钩子
-* `src/frame_warp_math.hpp` / `frame_warp_input.hpp` / `frame_warp_runtime.hpp` / `frame_warp_core.cpp` — Frame Warp 核心数学、Raw Input 截获、D3D12 运行时宿主与 8 个内联 HLSL Compute Shader
+* `src/frame_warp_math.hpp` / `frame_warp_input.hpp` / `frame_warp_runtime.hpp` / `frame_warp_core.cpp` / `fw_lifecycle.hpp` — Frame Warp 核心数学、异步 Raw Input 截获、全异步 D3D12 运行时宿主与生命周期协调器
+* `src/shaders/*.hlsl` — 8 个构建期由 `fxc.exe` 离线预编译的 HLSL Compute Shader（零运行时编译开销）
 * `src/fw_shim.cpp` / `src/latewarp_utils.hpp` — 签名校验与逐字节完整性校验的伴生 Shim
 * `src/fw_config.*` / `src/fw_log.*` / `src/fw_hook.hpp` — INI 解析、日志器与线程安全 Detours 事务封装
 * `docs/` — 架构移植规范与共存工程设计文档

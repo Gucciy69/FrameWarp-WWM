@@ -97,6 +97,10 @@ void Configure(Level level, const std::filesystem::path& file_path) {
   g_open_attempted = false;
 }
 
+bool Enabled(Level level) noexcept {
+  return level != Level::kOff && static_cast<int>(level) <= g_level.load(std::memory_order_relaxed);
+}
+
 void Shutdown() {
   std::unique_lock lock(g_mutex, std::try_to_lock);
   if (!lock.owns_lock()) return;
