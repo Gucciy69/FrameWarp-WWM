@@ -1,0 +1,22 @@
+LIBRARY dxgi
+EXPORTS
+    ApplyCompatResolutionQuirking = fw_thunk_0 @1
+    CompatString = fw_thunk_1 @2
+    CompatValue = fw_thunk_2 @3
+    DXGIDumpJournal = fw_thunk_3 @4
+    PIXBeginCapture = fw_thunk_4 @5
+    PIXEndCapture = fw_thunk_5 @6
+    PIXGetCaptureState = fw_thunk_6 @7
+    SetAppCompatStringPointer = fw_thunk_7 @8
+    UpdateHMDEmulationStatus = fw_thunk_8 @9
+    CreateDXGIFactory = fw_CreateDXGIFactory @10
+    CreateDXGIFactory1 = fw_CreateDXGIFactory1 @11
+    CreateDXGIFactory2 = fw_CreateDXGIFactory2 @12
+    DXGID3D10CreateDevice = fw_thunk_12 @13
+    DXGID3D10CreateLayeredDevice = fw_thunk_13 @14
+    DXGID3D10GetLayeredDeviceSize = fw_thunk_14 @15
+    DXGID3D10RegisterLayers = fw_thunk_15 @16
+    DXGIDeclareAdapterRemovalSupport = fw_thunk_16 @17
+    DXGIDisableVBlankVirtualization = fw_thunk_17 @18
+    DXGIGetDebugInterface1 = fw_thunk_18 @19
+    DXGIReportAdapterConfiguration = fw_thunk_19 @20
