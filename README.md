@@ -16,7 +16,7 @@
 >
 > **核心算法、相机与鼠标自动学习机制、第三人称角色防扭曲、前后帧空洞修补、全部 8 个 HLSL 计算着色器、`nvngx_latewarp.dll` 隔离运行时宿主与伴生 Shim 架构，以及全部 16 项 `[FrameWarp]` 参数体系，均源自 `MFGAdaUnlock-RenoDx` 作者的卓越设计与开创性工作**（其中的鼠标-相机标定算法源自 **[chasmlol/reflex2-framewarp-reshade](https://github.com/chasmlol/reflex2-framewarp-reshade)**，同样基于 MIT License）。
 >
-> 本仓库仅在此基础上完成 **ReShade / ImGui 依赖彻底剥离、独立 `dxgi.dll` 透明代理封装、与 `dlssg_for_sm86`（XeSS-FG 4X）的正交共存适配、以及面向《燕云十六声》的专项稳定性加固与调优**。由衷感谢上游开源作者的无私贡献与 MIT 开源精神！
+> 本仓库仅在此基础上完成 **ReShade / ImGui 依赖彻底剥离、独立 `dxgi.dll` 透明代理封装、与 `dlssg_for_sm86`（XeSS-FG 4X）的正交共存适配、以及面向《燕云十六声》的专项稳定性加固与调优**。由衷感谢上游开源作者的无私贡献与 MIT 开源精神
 
 ---
 
