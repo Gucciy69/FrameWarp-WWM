@@ -1,12 +1,34 @@
 # FrameWarp-WWM (Standalone Reflex 2 Frame Warp for 《燕云十六声》)
 
-面向 **《燕云十六声》（Where Winds Meet / `yysls.exe`）** 打造与调优的独立 **NVIDIA Reflex 2 Frame Warp（`nvngx_latewarp.dll`）** 降延迟插件（Windows x64 / DirectX 12）。
+> [!CAUTION]
+> **高风险警示（使用前必读）**
+>
+> 《燕云十六声》（Where Winds Meet / `yysls.exe`）是一款**联网游戏**。本插件通过本地未签名的 `dxgi.dll` 代理注入游戏进程，运行期间会对 **DXGI / D3D12 渲染管线、Streamline、`_nvngx.dll` 以及 `user32.dll` 鼠标原始输入（Raw Input）** 进行 Hook，并在本地释放隔离调用模块。
+>
+> * **反作弊与账号风险**：任何第三方 DLL 注入和输入层 Hook 在联网游戏中都存在被反作弊系统检测、拦截、强制退出甚至**账号处罚/封禁**的潜在风险（即使当前版本未触发，也无法保证游戏或反作弊更新后依然安全）。
+> * **稳定性风险**：游戏大版本更新、显卡驱动升级或 Streamline 版本变动均可能导致插件失效、画面异常或闪退。
+> * 本项目仅供个人技术学习与图形渲染研究，**请勿盲目在珍贵主号上使用**；一旦下载、编译或使用本插件，即视为你已充分知晓并自行承担一切可能产生的风险与后果。
 
-本项目最初旨在解决《燕云十六声》在高帧率场景下，使用外部 **XeSS-FG 4X（如 `dlssg_for_sm86` 的 `version.dll` 性能加速档）** 时既想保留极限帧率与流畅度、又希望显著压低多帧生成操作延迟的需求：
+> [!IMPORTANT]
+> **核心来源声明与诚挚致谢**
+>
+> 本项目并非从零发明，而是以 **[mavismmg/MFGAdaUnlock-RenoDx](https://github.com/mavismmg/MFGAdaUnlock-RenoDx)（MIT License）** 的 Frame Warp 模块为核心移植剥离而来。
+>
+> **核心算法、相机与鼠标自动学习机制、第三人称角色防扭曲、前后帧空洞修补、全部 8 个 HLSL 计算着色器、`nvngx_latewarp.dll` 隔离运行时宿主与伴生 Shim 架构，以及全部 16 项 `[FrameWarp]` 参数体系，均源自 `MFGAdaUnlock-RenoDx` 作者的卓越设计与开创性工作**（其中的鼠标-相机标定算法源自 **[chasmlol/reflex2-framewarp-reshade](https://github.com/chasmlol/reflex2-framewarp-reshade)**，同样基于 MIT License）。
+>
+> 本仓库仅在此基础上完成 **ReShade / ImGui 依赖彻底剥离、独立 `dxgi.dll` 透明代理封装、与 `dlssg_for_sm86`（XeSS-FG 4X）的正交共存适配、以及面向《燕云十六声》的专项稳定性加固与调优**。由衷感谢上游开源作者的无私贡献与 MIT 开源精神！
+
+---
+
+## 项目简介
+
+面向 **《燕云十六声》（Where Winds Meet / `yysls.exe`）** 构建与调优的独立 **NVIDIA Reflex 2 Frame Warp（`nvngx_latewarp.dll`）** 降延迟插件（Windows x64 / DirectX 12）。
+
+本项目主要解决《燕云十六声》在高帧率场景下，使用外部 **XeSS-FG 4X（如 [sdli1995/dlssg_for_sm86](https://github.com/sdli1995/dlssg_for_sm86) 的 `version.dll` 性能加速档）** 时既想保留极限帧率与流畅度、又希望显著压低多帧生成操作延迟的需求：
 * **零 ReShade 依赖、无内置调参面板、纯 INI 配置**（仅 `dxgi.dll` + `FrameWarp.ini` 两个文件）。
 * **直接调用游戏目录自带的官方签名 `Streamline\nvngx_latewarp.dll`**（不分发任何 NVIDIA 闭源二进制，并自动校验 `NVIDIA Corporation` 数字签名与独立隔离加载）。
 * **与 `dlssg_for_sm86`（`version.dll` + XeSS-FG 4X）正交共存**：只读观察 Streamline 相机/深度/运动矢量与 NGX 帧生成评估，不修改任何帧生成参数、不触发 `foreign_fg_mod`，实机测试中 4X 生成帧匹配率达 **100%**。
-* **完整沿用 `MFGAdaUnlock-RenoDx`（MIT）的 `[FrameWarp]` 16 项参数体系**，并针对第三人称镜头、边缘/空洞修补、外部 Overlay（RTSS / Steam / NVIDIA App）串联、GPU 等待超时防 TDR 及安全退出做了深度加固。
+* **完整沿用 `MFGAdaUnlock-RenoDx` 的 `[FrameWarp]` 16 项参数体系**，并针对第三人称镜头、边缘/空洞修补、外部 Overlay（RTSS / Steam / NVIDIA App）串联、GPU 等待超时防 TDR 及安全退出做了专项加固。
 
 ---
 
@@ -27,7 +49,7 @@
 
 ## 快速安装（《燕云十六声》）
 
-1. 将编译或发布的 `dxgi.dll` 与 `FrameWarp.ini` 复制到《燕云十六声》可执行文件同目录：
+1. 将编译或 Releases 下载的 `dxgi.dll` 与 `FrameWarp.ini` 复制到《燕云十六声》可执行文件同目录：
    * `...\Engine\Binaries\Win64rh\`
    * `...\Engine\Binaries\Win64r\`（若也会从此目录启动）
 2. 确保游戏目录内存在官方自带的 `Streamline\nvngx_latewarp.dll`（本插件默认优先自动加载该路径）。
@@ -43,27 +65,63 @@
 ```ini
 [FrameWarp]
 Enabled=1
-MaxDegrees=10          ; 单帧最大允许扭转角度 (1..30)
-MaxLeadMs=20           ; 第一人称/通用最大超前时间 (0..200 ms, 0=不限)
-KeepHud=1              ; 保护 HUD 并启用基于 hudless 的近景边缘颜色识别
-HoldNearCm=75          ; 近景防扭曲距离阈值 (0..500 cm)
-HoldGrowPx=2           ; 主角/近景轮廓外扩保护像素 (0..64 px)
-ThirdPersonHold=1      ; 第三人称自动锁定主角，减少转镜重影
-HoldMoving=1           ; 结合运动矢量与颜色块保护跟随相机移动的前景/发丝
-ThirdPersonLeadMs=10   ; 第三人称最大追回延迟 (0..200 ms; 8=最稳, 10~12=更跟手)
-Holes=1                ; 利用前后真实帧深度填补主角身后空洞
-GeneratedMouseOnly=1   ; 生成帧仅按鼠标纯旋转扭曲，避免位移撕裂
-ViewModel=0            ; 武器分层模式（第三人称保持 0）
-Background=0           ; 历史背景缓存（实验项，保持 0）
-Debug=0                ; 调试着色 (1=显示绿/蓝/橙/品红掩码)
-TraceCsv=0             ; 逐帧时序 CSV 记录（排障用）
-RuntimePath=           ; 留空自动查找 Streamline\nvngx_latewarp.dll
+MaxDegrees=10
+MaxLeadMs=20
+KeepHud=1
+HoldNearCm=75
+HoldGrowPx=2
+ThirdPersonHold=1
+HoldMoving=1
+ThirdPersonLeadMs=10
+Holes=1
+GeneratedMouseOnly=1
+ViewModel=0
+Background=0
+Debug=0
+TraceCsv=0
+RuntimePath=
 
 [Logging]
-Level=3                ; 0=关, 1=Error, 2=Warn, 3=Info, 4=Debug
+Level=3
 File=FrameWarp.log
 SummaryIntervalMs=10000
 ```
+
+### 各参数详细作用与调优指南
+
+#### 1. 核心延迟与视角扭转幅度控制
+
+| 参数 | 范围 / 默认值 | 详细作用与调整效果 |
+| :--- | :--- | :--- |
+| **`Enabled`** | `0` / `1`（默认 `1`） | 总开关。设为 `0` 时插件退化为纯透明 `dxgi.dll` 转发，不安装 Streamline/NGX/鼠标钩子，零额外开销，可用于不删文件快速开关对比。 |
+| **`ThirdPersonLeadMs`** | `0..200`（默认 `10`） | **《燕云十六声》最核心的手感调优参数**。控制第三人称镜头下 Frame Warp 每帧最多允许“追回”多少毫秒的延迟上限。<br>• **调高（如 `10` → `12` / `15`）**：进一步降低转向延迟、镜头更跟手；但旋转角度变大，可能逐渐出现主角边缘轻微光晕、屏幕边缘拉伸条变宽，以及极速甩鼠时 UI 轻微偏移。<br>• **调低（如 `10` → `6` / `8`）**：画面最干净、零边缘瑕疵，同时延迟追回量相应减少。建议范围 **`8 ~ 12`**。 |
+| **`MaxLeadMs`** | `0..200`（默认 `20`） | 通用/第一人称模式下的最大超前追回上限（毫秒，`0` 表示不限制）。在《燕云十六声》识别出第三人称后，实际生效上限由 `ThirdPersonLeadMs` 接管（取两者较小值）。 |
+| **`MaxDegrees`** | `1..30`（默认 `10`） | 单帧允许扭转的最大角度上限（度）。超过此角度会按比例截断。<br>• 平时小幅转镜仅需 `0.1° ~ 0.6°` 远碰不到上限；若**极速大甩鼠标**时觉得屏幕左右边缘黑边/拉伸条过于明显，可适当降到 **`5 ~ 6`**。 |
+| **`GeneratedMouseOnly`** | `0` / `1`（默认 `1`） | **多帧生成（4X）强烈建议保持 `1`**。开启后，生成的插值帧仅基于自身插值相机叠加“纯鼠标旋转”，不额外叠加上一帧到下一帧的角色位移/镜头平移，能大幅减少主角身后的背景空洞与撕裂；设为 `0` 会激进追踪更新相机位置，容易导致第三人称重影加重。 |
+
+#### 2. 主角轮廓保护、HUD 与空洞修补（画质稳定性）
+
+| 参数 | 范围 / 默认值 | 详细作用与调整效果 |
+| :--- | :--- | :--- |
+| **`KeepHud`** | `0` / `1`（默认 `1`） | **务必保持 `1`**。不仅用于在游戏提供独立 UI 层时固定 HUD，更是 `HoldMoving` 利用燕云的 `hudless`（无 HUD 纯 3D 层）进行前景颜色边缘识别的前提条件；关闭会导致角色发丝/特效保护能力下降。 |
+| **`ThirdPersonHold`** | `0` / `1`（默认 `1`） | **《燕云十六声》必开**。自动识别镜头绕主角公转的距离，将主角本体写入 `NoWarpMask` 固定原位，防止转镜头时主角整个人被扭曲变形或与背景撕裂。 |
+| **`HoldMoving`** | `0` / `1`（默认 `1`） | **《燕云十六声》必开**。结合游戏的运动矢量（Motion Vectors）与 `hudless` 颜色块匹配，识别并保护跟随相机移动、但缺乏深度信息的细节（如武侠角色飘逸的头发丝、武器流光、衣袂边缘），避免它们在转镜头时“掉队”撕裂。 |
+| **`HoldGrowPx`** | `0..64`（默认 `2`） | 在被保护的主角/近景轮廓外额外向外扩展的保护像素宽度。<br>• **调高（如 `3 ~ 4`）**：若甩镜头时发现人物头发丝、武器发光边缘仍有轻微断裂，可稍微调大以包住边缘；<br>• **调低（如 `1`）**：若觉得人物四周紧贴着的一小圈背景跟着人物“发粘/发糊”，可调小到 `1`（设为 `0` 则不外扩）。 |
+| **`HoldNearCm`** | `0..500`（默认 `75`） | 近景防扭曲深度阈值（厘米，`0` 为关闭）。将距离相机小于该距离的极近物体固定原位，主要服务于第一人称武器或贴脸前景；在第三人称下会与 `ThirdPersonHold` 协同取较大保护范围，保持默认 `75` 即可。 |
+| **`Holes`** | `0` / `1`（默认 `1`） | **强烈建议保持 `1`**。第三人称绕主角转镜时，主角身体遮挡后方露出的缝隙会产生“空洞”；设为 `1` 时利用前后真实帧的深度一致性精准填补空洞，设为 `0` 则完全交给 NVIDIA 运行时做模糊拉伸填充（光晕会明显加重）。 |
+| **`ViewModel`** | `0` / `1`（默认 `0`） | 第一人称武器独立分层覆层模式。在《燕云十六声》这类第三人称游戏中**请保持 `0`**。 |
+| **`Background`** | `0` / `1`（默认 `0`） | 实验性历史背景缓存（跨帧保留被近景遮挡的背景以减少光晕）。在部分复杂场景下可能误将历史背景涂覆到人物边缘上，**日常建议保持 `0`**。 |
+
+#### 3. 路径、调试与日志控制
+
+| 参数 | 范围 / 默认值 | 详细作用与调整效果 |
+| :--- | :--- | :--- |
+| **`RuntimePath`** | 路径字符串（默认留空） | 手动指定 `nvngx_latewarp.dll` 的完整文件路径或所在目录。**留空即可**，插件会按优先级自动命中游戏自带的 `Streamline\nvngx_latewarp.dll` 并校验 `NVIDIA Corporation` 签名。 |
+| **`Debug`** | `0` / `1`（默认 `0`） | 调试掩码着色开关（仅用于直观排障，日常游玩务必设 `0`）：**绿色**=被固定的主角/近景轮廓，**蓝色/青色**=前后帧补洞区域，**橙色**=屏幕边缘修补条，**品红**=识别到的 HUD，**黄色**=历史背景填充。 |
+| **`TraceCsv`** | `0` / `1`（默认 `0`） | 设为 `1` 时将每帧的精确时间戳、相机角差、追回毫秒数写入 `FrameWarp-trace.csv`（最多 10 万行），用于离线性能分析；日常游玩保持 `0`。 |
+| **`[Logging] Level`** | `0..4`（默认 `3`） | 日志详细度：`0=关闭`、`1=仅错误`、`2=警告`、`3=常规信息（含汇总统计）`、`4=详细调试`。稳定使用后若不需要看汇总统计，可改为 `1` 减少磁盘写入。 |
+| **`[Logging] File`** | 文件名（默认 `FrameWarp.log`） | 日志输出文件名（默认保存在 `dxgi.dll` 同目录）。 |
+| **`[Logging] SummaryIntervalMs`** | `1000..600000`（默认 `10000`） | 每隔多少毫秒在日志中输出一次帧率、匹配率与延迟追回汇总（默认 10 秒一次）。 |
 
 ---
 
@@ -103,8 +161,11 @@ SummaryIntervalMs=10000
 
 ## 致谢与许可
 
-本项目以 **MIT License** 开源（详见 [LICENSE](LICENSE) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
-* 核心 Frame Warp 算法、HLSL 着色器与运行时宿主移植自 [mavismmg/MFGAdaUnlock-RenoDx](https://github.com/mavismmg/MFGAdaUnlock-RenoDx)（MIT）及 [chasmlol/reflex2-framewarp-reshade](https://github.com/chasmlol/reflex2-framewarp-reshade)（MIT）。
-* 本项目与 NVIDIA、网易或《燕云十六声》官方无任何关联。
+本项目以 **MIT License** 开源（详见 [LICENSE](LICENSE) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。再次向以下开源项目与作者致以最诚挚的感谢：
 
-> **免责声明**：本工具通过本地 `dxgi.dll` 代理与图形/输入钩子运行，仅供技术研究与学习交流；在联网游戏中使用第三方 DLL 存在被反作弊检测或随游戏更新失效的风险，请自行评估并承担相应责任。
+* **[mavismmg/MFGAdaUnlock-RenoDx](https://github.com/mavismmg/MFGAdaUnlock-RenoDx)**（MIT License）— 本项目 Frame Warp 核心引擎、HLSL 着色器、隔离运行时架构与参数体系的直接来源，感谢作者高质量的工程设计与开源共享。
+* **[chasmlol/reflex2-framewarp-reshade](https://github.com/chasmlol/reflex2-framewarp-reshade)**（MIT License）— 鼠标-相机灵敏度与输入滞后自动标定方法来源。
+* **[sdli1995/dlssg_for_sm86](https://github.com/sdli1995/dlssg_for_sm86)** — 提供高性能 XeSS-FG 4X 加速方案与详尽架构文档，使本作得以与之实现高效互补共存。
+* **[Microsoft Detours](https://github.com/microsoft/Detours)**（MIT License）与 **NVIDIA Streamline / DLSS SDK** 公共头文件。
+
+本项目与 NVIDIA、网易或《燕云十六声》官方无任何关联。
