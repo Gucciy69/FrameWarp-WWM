@@ -2,7 +2,7 @@
 
 面向 **《燕云十六声》（Where Winds Meet / `yysls.exe`）** 打造与调优的独立 **NVIDIA Reflex 2 Frame Warp（`nvngx_latewarp.dll`）** 降延迟插件（Windows x64 / DirectX 12）。
 
-本项目最初旨在解决《燕云十六声》在多人团本与高帧率场景下，使用外部 **XeSS-FG 4X（如 `dlssg_for_sm86` 的 `version.dll` 性能加速档）** 时既想保留极限帧率与流畅度、又希望显著压低多帧生成操作延迟的需求：
+本项目最初旨在解决《燕云十六声》在高帧率场景下，使用外部 **XeSS-FG 4X（如 `dlssg_for_sm86` 的 `version.dll` 性能加速档）** 时既想保留极限帧率与流畅度、又希望显著压低多帧生成操作延迟的需求：
 * **零 ReShade 依赖、无内置调参面板、纯 INI 配置**（仅 `dxgi.dll` + `FrameWarp.ini` 两个文件）。
 * **直接调用游戏目录自带的官方签名 `Streamline\nvngx_latewarp.dll`**（不分发任何 NVIDIA 闭源二进制，并自动校验 `NVIDIA Corporation` 数字签名与独立隔离加载）。
 * **与 `dlssg_for_sm86`（`version.dll` + XeSS-FG 4X）正交共存**：只读观察 Streamline 相机/深度/运动矢量与 NGX 帧生成评估，不修改任何帧生成参数、不触发 `foreign_fg_mod`，实机测试中 4X 生成帧匹配率达 **100%**。
