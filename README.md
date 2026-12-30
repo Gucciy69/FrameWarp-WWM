@@ -34,7 +34,7 @@
 
 ## 版本更新记录
 
-### v1.1.2（双模型交叉审查深度稳定性与工程加固）
+### v1.1.2（审查深度稳定性与工程加固）
 * **消除 Hook 与输入层潜在锁序反转**：将 `fw_hook.hpp` 事务结果日志移至释放 `ProcessHeapGuard` 进程堆锁之后；将 `frame_warp_input.hpp` 的 `GetClassNameA` / `GetModuleHandleExW` / 日志输出全部移至释放 `g_registration` 锁之后，显著降低并发死锁与 Loader Lock 风险。
 * **D3D12 能力自检与显存保留监控**：新增 `D3D12_FEATURE_D3D12_OPTIONS3`（`WriteBufferImmediate`）与 `D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD` 能力检查；修复 `AutoHudMask=1` 时部分 HUD 纹理分配失败未自动调用 `MaskFail()` 降级的问题；为长期保留的旧副本新增字节估算与每 128 MiB 限频告警。
 * **日志实时共享只读与统计加固**：`FrameWarp.log` 改为 `_SH_DENYWR` 共享模式，支持**游戏运行期间直接只读查看实时日志**；新增异步日志队列丢弃计数，并将区间统计全面切换为原子 `exchange(0)`。
