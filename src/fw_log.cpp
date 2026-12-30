@@ -4,6 +4,7 @@
 #include "fw_common.hpp"
 
 #include <windows.h>
+#include <share.h>
 
 #include <atomic>
 #include <cstdarg>
@@ -37,7 +38,7 @@ void EnsureOpenLocked() {
   if (g_path.has_parent_path()) {
     std::filesystem::create_directories(g_path.parent_path(), ec);
   }
-  _wfopen_s(&g_file, g_path.c_str(), L"wb");
+  g_file = _wfsopen(g_path.c_str(), L"wb", _SH_DENYWR);
   if (g_file) {
     setvbuf(g_file, nullptr, _IOFBF, 4096);
   }
@@ -53,17 +54,24 @@ struct Entry {
 Entry entries[512]{};
 SRWLOCK pending = SRWLOCK_INIT;
 size_t head = 0, tail = 0;
+std::atomic<uint64_t> g_deferred_dropped{0};
 }  // namespace
 
+uint64_t DroppedCount() noexcept {
+  return g_deferred_dropped.load(std::memory_order_relaxed);
+}
+
 void* TryReserve(Job job) noexcept {
-  if (!TryAcquireSRWLockExclusive(&pending)) return nullptr;
-  if (tail - head == std::size(entries)) {
+  if (TryAcquireSRWLockExclusive(&pending)) {
+    if (tail - head < std::size(entries)) {
+      Entry& entry = entries[tail % std::size(entries)];
+      entry.run = job;
+      return entry.data;
+    }
     ReleaseSRWLockExclusive(&pending);
-    return nullptr;
   }
-  Entry& entry = entries[tail % std::size(entries)];
-  entry.run = job;
-  return entry.data;
+  g_deferred_dropped.fetch_add(1, std::memory_order_relaxed);
+  return nullptr;
 }
 
 void Commit() noexcept {
@@ -71,8 +79,8 @@ void Commit() noexcept {
   ReleaseSRWLockExclusive(&pending);
 }
 
-// Only the maintenance thread consumes. Leave the slot occupied while calling
-// out, so no producer can overwrite the captured object.
+// Single consumer: maintenance, then cleanup after joining it. Leave the slot
+// occupied while calling out so no producer can overwrite the captured object.
 void Drain() {
   for (size_t i = 0; i < std::size(entries); ++i) {
     AcquireSRWLockExclusive(&pending);

@@ -455,7 +455,7 @@ class Host {
                       : ("EvaluateFeature 0x" + Hex(r)).c_str());
     }
     EdgeFix(l, in, hud ? hudless : colour_.Get(), hud ? ui : nullptr, buffer, slot_index);
-    if (in.debug) Tint(l, held, hud && ui == ui_.Get(), slot_index);
+    if (in.debug && output_typed_load_) Tint(l, held, hud && ui == ui_.Get(), slot_index);
     // The warped picture back in place.
     Step("copy back to the back buffer");
     Barrier(l, output_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -640,13 +640,14 @@ class Host {
     return false;
   }
 
-  // Shared compute infrastructure (heap, counters, command list2) independent of automatic HUD diffing.
-  bool ComputeReady() const {
-    return mask_heap_ != nullptr && mask_counter_ != nullptr && mask_readback_ != nullptr && list2_ != nullptr;
+  bool ComputeReady() const { return mask_heap_ != nullptr; }
+
+  // Only HUD detection and Hold clear counters with WriteBufferImmediate.
+  bool CountersReady() const {
+    return ComputeReady() && mask_counter_ && mask_readback_ && list2_;
   }
 
-  // Automatic HUD diffing availability (only gates HudMask, never Hold / EdgeFix / Holes / Depth24).
-  bool HudMaskReady() const { return ComputeReady() && mask_pipeline_ != nullptr && !mask_off_; }
+  bool HudMaskReady() const { return CountersReady() && mask_pipeline_ && !mask_off_; }
 
   bool BuildPipelines(const std::atomic_bool& cancel, uint8_t& mask) {
     if (cancel.load(std::memory_order_acquire)) return false;
@@ -679,15 +680,25 @@ class Host {
       return SUCCEEDED(
           device_->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, IID_PPV_ARGS(&out)));
     };
-    void* mask_mapped = nullptr;
-    if (!buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST,
-                mask_counter_) ||
-        !buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, mask_readback_) ||
-        FAILED(mask_readback_->Map(0, nullptr, &mask_mapped)) || FAILED(list_.As(&list2_))) {
-      Log("compute counter buffer creation failed.");
-      return false;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS3 options3{};
+    if (FAILED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &options3, sizeof(options3))) ||
+        !(options3.WriteBufferImmediateSupportFlags & D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT) ||
+        FAILED(list_.As(&list2_))) {
+      list2_.Reset();
+      opts_.auto_hud_mask = opts_.hold = opts_.hold_moving = false;
+      opts_.background = opts_.view_model = false;
+      Log("WriteBufferImmediate unavailable on direct lists; automatic HUD mask and Hold disabled.");
+    } else {
+      void* mask_mapped = nullptr;
+      if (!buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                  D3D12_RESOURCE_STATE_COPY_DEST, mask_counter_) ||
+          !buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, mask_readback_) ||
+          FAILED(mask_readback_->Map(0, nullptr, &mask_mapped))) {
+        Log("compute counter buffer creation failed.");
+        return false;
+      }
+      mask_counts_ = static_cast<const volatile uint32_t*>(mask_mapped);
     }
-    mask_counts_ = static_cast<const volatile uint32_t*>(mask_mapped);
     if (cancel.load(std::memory_order_acquire)) return false;
 
     D3D12_ROOT_PARAMETER parameters[2]{};
@@ -744,7 +755,7 @@ class Host {
     }
     if (cancel.load(std::memory_order_acquire)) return false;
 
-    // 4. Hold shader (only built when near/third-person/moving hold is enabled)
+    // 4. Hold shader (only built for near, third-person or view-model hold)
     if (opts_.hold) {
       Microsoft::WRL::ComPtr<ID3DBlob> hold_blob;
       D3D12_DESCRIPTOR_RANGE hold_ranges[5]{};
@@ -974,7 +985,7 @@ class Host {
   }
 
   bool Hold(ID3D12GraphicsCommandList* l, const Inputs& in, uint32_t slot) {
-    if (!nowarp_ || !ComputeReady() || !hold_pipeline_) return false;
+    if (!nowarp_ || !CountersReady() || !hold_pipeline_) return false;
     const D3D12_RESOURCE_DESC dd = in.depth->GetDesc();
     const DXGI_FORMAT format = dd.Format == DXGI_FORMAT_R32_TYPELESS || dd.Format == DXGI_FORMAT_D32_FLOAT
                                    ? DXGI_FORMAT_R32_FLOAT
@@ -1590,13 +1601,32 @@ class Host {
       colour_.Reset();
       return false;
     }
+    // Tint reads its output UAV using the typed view. A store-only format can still warp.
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT view{Typed(d.Format)};
+    if (view.Format == support.Format) view = support;
+    else if (FAILED(device_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &view, sizeof(view))))
+      view.Support2 = D3D12_FORMAT_SUPPORT2_NONE;
+    output_typed_load_ = (view.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0;
+
     ui_.Reset();
+    hud_history_.Reset();
     mask_tick_ = 0;
     hud_established_ = false;
-    if (opts_.auto_hud_mask) {
-      if (SUCCEEDED(
-              device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, kRead, nullptr, IID_PPV_ARGS(&ui_))))
+    if (opts_.auto_hud_mask && !mask_off_) {
+      D3D12_RESOURCE_DESC hd = d;
+      hd.Format = DXGI_FORMAT_R32_FLOAT;
+      if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, kRead, nullptr,
+                                                  IID_PPV_ARGS(&ui_))) ||
+          FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &hd,
+                                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                  IID_PPV_ARGS(&hud_history_)))) {
+        ui_.Reset();
+        hud_history_.Reset();
+        MaskFail("HUD mask textures could not be created");
+      } else {
         ui_->SetName(L"FrameWarp HUD found");
+        hud_history_->SetName(L"FrameWarp HUD history");
+      }
     }
     layer_scene_.Reset();
     layer_ui_.Reset();
@@ -1607,16 +1637,6 @@ class Host {
       if (SUCCEEDED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, kRead, nullptr,
                                                      IID_PPV_ARGS(&layer_ui_))))
         layer_ui_->SetName(L"FrameWarp weapon and HUD layer");
-    }
-    hud_history_.Reset();
-    if (opts_.auto_hud_mask) {
-      D3D12_RESOURCE_DESC hd = d;
-      hd.Format = DXGI_FORMAT_R32_FLOAT;
-      hd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-      if (SUCCEEDED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &hd,
-                                                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
-                                                     IID_PPV_ARGS(&hud_history_))))
-        hud_history_->SetName(L"FrameWarp HUD history");
     }
     scene_.Reset();
     if (opts_.auto_hud_mask || opts_.keep_hud) {
@@ -1763,6 +1783,7 @@ class Host {
   Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list_;
   Microsoft::WRL::ComPtr<ID3D12Resource> colour_, output_;
   D3D12_RESOURCE_DESC picture_{};
+  bool output_typed_load_ = false;
   Slot slots_[kSlots];
   uint64_t fence_value_ = 0, next_ = 0;
   uint32_t width_ = 0, height_ = 0, frame_id_ = 0;

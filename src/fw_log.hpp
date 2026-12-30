@@ -5,6 +5,7 @@
 #include <type_traits>
 #include <new>
 #include <cstddef>
+#include <cstdint>
 #include <string>
 
 namespace fw::log {
@@ -27,6 +28,7 @@ void Printf(Level level, const char* fmt, ...);
 using Job = void(*)(void*);
 void* TryReserve(Job job) noexcept;
 void Commit() noexcept;
+uint64_t DroppedCount() noexcept;  // Cumulative, including producer contention.
 void Drain();
 template<class F>
 void Defer(F fn) noexcept {

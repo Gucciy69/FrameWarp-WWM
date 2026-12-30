@@ -206,31 +206,54 @@ inline bool Ours(RAWINPUTDEVICE& device) {
 }
 
 // The game's own registration again, as it asked for it.
-inline void GiveBack(const char* why) {
+enum class RestoreResult { kUnchanged, kRestored, kFailed };
+
+inline RestoreResult GiveBackLocked() {
   g_closed.store(true, std::memory_order_release);
-  std::lock_guard lock(g_registration);
   if (g_mode.exchange(static_cast<int>(Mode::kReadOnly), std::memory_order_acq_rel) !=
       static_cast<int>(Mode::kTaken))
-    return;
+    return RestoreResult::kUnchanged;
   RAWINPUTDEVICE device{1, 2, g_game_flags.load(std::memory_order_relaxed),
                         g_game_target.load(std::memory_order_relaxed)};
   const RegisterFn reg = g_real_register != nullptr ? g_real_register : &RegisterRawInputDevices;
   const BOOL ok = reg(&device, 1, sizeof(device));
   Took(g_arrived.load(std::memory_order_acquire));
+  return ok ? RestoreResult::kRestored : RestoreResult::kFailed;
+}
+
+inline void LogRestore(const char* why, RestoreResult result) {
+  if (result == RestoreResult::kUnchanged) return;
   char text[256];
   std::snprintf(text, sizeof(text),
                 "%s: the mouse's raw input is the game's again (%s); Frame Warp sees only what the "
                 "game reads and does not warp.",
-                why != nullptr ? why : "requested", ok ? "registered" : "could not register");
+                why != nullptr ? why : "requested",
+                result == RestoreResult::kRestored ? "registered" : "could not register");
   Log(fw::log::Level::kWarn, text);
 }
 
+inline void GiveBack(const char* why) {
+  g_closed.store(true, std::memory_order_release);
+  std::unique_lock lock(g_registration);
+  const auto result = GiveBackLocked();
+  lock.unlock();
+  LogRestore(why, result);
+}
+
 inline BOOL WINAPI HookedRegister(PCRAWINPUTDEVICE devices, UINT count, UINT size) {
-  std::lock_guard lock(g_registration);
+  std::unique_lock lock(g_registration);
+  const auto restore_and_forward = [&] {
+    const auto result = GiveBackLocked();
+    const BOOL done = g_real_register(devices, count, size);
+    const DWORD error = GetLastError();
+    lock.unlock();
+    LogRestore("takeover closed", result);
+    SetLastError(error);
+    return done;
+  };
   if (g_closed.load(std::memory_order_acquire) || g_buffer_seen.load(std::memory_order_acquire)) {
     // Restore before forwarding any newer game registration, never after it.
-    GiveBack("takeover closed");
-    return g_real_register(devices, count, size);
+    return restore_and_forward();
   }
   if (devices == nullptr || size != sizeof(RAWINPUTDEVICE) ||
       count == 0 || count > 64 || g_mode.load(std::memory_order_acquire) == static_cast<int>(Mode::kReadOnly) ||
@@ -245,26 +268,31 @@ inline BOOL WINAPI HookedRegister(PCRAWINPUTDEVICE devices, UINT count, UINT siz
   }
   if (!taking && !leaving) return g_real_register(devices, count, size);
   if (taking && (g_closed.load() || g_buffer_seen.load(std::memory_order_acquire))) {
-    GiveBack("takeover closed");
-    return g_real_register(devices, count, size);
+    return restore_and_forward();
   }
   BOOL done = g_real_register(mine, count, size);
   if (!done && taking) {
     // Not with our window: as the game asked, and Frame Warp reads what it reads.
+    const DWORD takeover_error = GetLastError();
     done = g_real_register(devices, count, size);
+    const DWORD error = GetLastError();
     g_mode.store(static_cast<int>(Mode::kReadOnly), std::memory_order_release);
+    lock.unlock();
     char text[160];
     std::snprintf(text, sizeof(text),
                   "the mouse's raw input could not be taken over (error %lu); Frame Warp sees "
                   "only what the game reads.",
-                  GetLastError());
+                  takeover_error);
     Log(fw::log::Level::kWarn, text);
+    SetLastError(error);
     return done;
   }
   if (done) {
     g_mode.store(static_cast<int>(taking ? Mode::kTaken : Mode::kNone), std::memory_order_release);
     if (taking && (g_closed.load() || g_buffer_seen.load(std::memory_order_acquire))) {
-      GiveBack("the game reads its raw input with GetRawInputBuffer");
+      const auto result = GiveBackLocked();
+      lock.unlock();
+      LogRestore("the game reads its raw input with GetRawInputBuffer", result);
       return done;
     }
     HWND target = nullptr;
@@ -282,13 +310,15 @@ inline BOOL WINAPI HookedRegister(PCRAWINPUTDEVICE devices, UINT count, UINT siz
     last_target = target;
     last_flags = cur_flags;
     const fw::log::Level log_level = changed ? fw::log::Level::kInfo : fw::log::Level::kDebug;
+    const auto caller = reinterpret_cast<LPCWSTR>(_ReturnAddress());
+    lock.unlock();
     if (fw::log::Enabled(log_level)) {
       char cls[96] = "none";
       if (target != nullptr) GetClassNameA(target, cls, sizeof(cls));
       HMODULE from = nullptr;
       char module[MAX_PATH] = "?";
       if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                             reinterpret_cast<LPCWSTR>(_ReturnAddress()), &from))
+                             caller, &from))
         GetModuleFileNameA(from, module, sizeof(module));
       const char* base = std::strrchr(module, '\\');
       char text[480];
@@ -387,12 +417,13 @@ inline void Initialize() {
     Log(fw::log::Level::kWarn, "the raw-input hooks did not go in; Frame Warp does not warp.");
     return;
   }
-  std::lock_guard lock(g_registration);
+  std::unique_lock lock(g_registration);
   g_hooked.store(true, std::memory_order_release);
   if (g_mode.load() == static_cast<int>(Mode::kTaken)) return;  // A game registration won the race.
   if (g_closed.load() || g_buffer_seen.load(std::memory_order_acquire) ||
       g_mode.load(std::memory_order_acquire) == static_cast<int>(Mode::kReadOnly)) {
     g_mode.store(static_cast<int>(Mode::kReadOnly), std::memory_order_release);
+    lock.unlock();
     Log(fw::log::Level::kInfo,
         "GetRawInputBuffer already observed or read-only mode active; skipping raw-input takeover.");
     return;
@@ -402,6 +433,7 @@ inline void Initialize() {
   GetRegisteredRawInputDevices(nullptr, &count, sizeof(RAWINPUTDEVICE));
   RAWINPUTDEVICE devices[64];
   if (count == 0 || count > 64 || GetRegisteredRawInputDevices(devices, &count, sizeof(RAWINPUTDEVICE)) == UINT(-1)) {
+    lock.unlock();
     Log(fw::log::Level::kInfo,
         "the game has not registered for the mouse's raw input yet; it is taken over when it does.");
     return;
@@ -419,20 +451,25 @@ inline void Initialize() {
     if (g_real_register(&device, 1, sizeof(device))) {
       g_mode.store(static_cast<int>(Mode::kTaken), std::memory_order_release);
       if (g_closed.load() || g_buffer_seen.load(std::memory_order_acquire)) {
-        GiveBack("the game reads its raw input with GetRawInputBuffer");
+        const auto result = GiveBackLocked();
+        lock.unlock();
+        LogRestore("the game reads its raw input with GetRawInputBuffer", result);
         return;
       }
+      lock.unlock();
       char text[160];
       std::snprintf(text, sizeof(text),
                     "the game's raw input for the mouse (flags 0x%lX) arrives at Frame Warp first now.", flags);
       Log(fw::log::Level::kInfo, text);
     } else {
       g_mode.store(static_cast<int>(Mode::kReadOnly), std::memory_order_release);
+      lock.unlock();
       Log(fw::log::Level::kWarn,
           "the mouse's raw input could not be taken over; Frame Warp sees only what the game reads.");
     }
     return;
   }
+  lock.unlock();
   Log(fw::log::Level::kInfo,
       "the game has not registered for the mouse's raw input yet; it is taken over when it does.");
 }

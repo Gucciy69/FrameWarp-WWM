@@ -129,6 +129,58 @@ inline ThreadCoverage OpenOtherThreads() {
   return result;
 }
 
+struct InstallResult {
+  LONG error;
+  size_t thread_count;
+  const char* stage;
+};
+
+// Return only scalars. Logging here could take the logger mutex under the process heap lock.
+inline InstallResult AttachAll(const std::vector<std::pair<void**, void*>>& pairs,
+                               const std::vector<std::atomic<void*>*>& slots) {
+  ProcessHeapGuard heap;
+  LONG error = DetourTransactionBegin();
+  if (error != NO_ERROR) return {error, 0, "begin"};
+
+  auto threads = OpenOtherThreads();
+  const size_t thread_count = threads.handles.size();
+  const char* stage = "register threads";
+  if (!threads.complete) error = threads.error ? threads.error : ERROR_GEN_FAILURE;
+  for (HANDLE h : threads.handles) {
+    if (error != NO_ERROR) break;
+    error = DetourUpdateThread(h);
+  }
+  if (error == NO_ERROR) error = DetourUpdateThread(GetCurrentThread());
+
+  if (error == NO_ERROR) {
+    stage = "attach";
+    for (size_t i = 0; i < pairs.size(); ++i) {
+      const auto& [real, replacement] = pairs[i];
+      PDETOUR_TRAMPOLINE trampoline = nullptr;
+      error = DetourAttachEx(real, replacement, slots.empty() ? nullptr : &trampoline, nullptr, nullptr);
+      if (error != NO_ERROR) break;
+      if (!slots.empty()) {
+        if (!trampoline) {
+          error = ERROR_INVALID_ADDRESS;
+          break;
+        }
+        // On x64 rbCode starts at offset zero. Publish before commit resumes other threads.
+        slots[i]->store(trampoline, std::memory_order_release);
+      }
+    }
+  }
+  if (error == NO_ERROR) {
+    stage = "commit";
+    error = DetourTransactionCommit();
+  } else {
+    DetourTransactionAbort();
+  }
+  if (error != NO_ERROR)
+    for (auto* slot : slots) slot->store(nullptr, std::memory_order_release);
+  threads.Close();
+  return {error, thread_count, stage};
+}
+
 }  // namespace internal
 
 inline bool Install(HMODULE module, const std::vector<HookItem>& hooks, const char* module_label,
@@ -161,54 +213,19 @@ inline bool Install(HMODULE module, const std::vector<HookItem>& hooks, const ch
     *real = reinterpret_cast<void*>(GetProcAddress(module, name));
   }
 
-  std::lock_guard transaction(TransactionLock());
-  ProcessHeapGuard heap;
-  if (DetourTransactionBegin() != NO_ERROR) {
-    clear_resolved();
+  internal::InstallResult result{};
+  {
+    std::lock_guard transaction(TransactionLock());
+    result = internal::AttachAll(resolved, slots);
+    if (result.error != NO_ERROR) clear_resolved();
+  }
+  if (result.error != NO_ERROR) {
+    fw::log::Printf(fw::log::Level::kError, "hook: %s failed in %s (error %ld, %zu other threads)",
+                    result.stage, module_label, result.error, result.thread_count);
     return false;
   }
-
-  auto threads = internal::OpenOtherThreads();
-  bool ok = threads.complete;
-  for (HANDLE h : threads.handles) {
-    if (DetourUpdateThread(h) != NO_ERROR) ok = false;
-  }
-  if (DetourUpdateThread(GetCurrentThread()) != NO_ERROR) ok = false;
-
-  if (!ok) {
-    DetourTransactionAbort();
-    threads.Close();
-    clear_resolved();
-    fw::log::Error("hook: could not register every thread with Detours transaction");
-    return false;
-  }
-
-  for (size_t i = 0; i < resolved.size(); ++i) {
-    auto& [real, replacement] = resolved[i];
-    PDETOUR_TRAMPOLINE trampoline = nullptr;
-    if (DetourAttachEx(real, replacement, slots.empty() ? nullptr : &trampoline, nullptr, nullptr) != NO_ERROR ||
-        (!slots.empty() && !trampoline)) {
-      ok = false;
-      break;
-    }
-    // On x64 rbCode starts at offset zero in DETOUR_TRAMPOLINE. Publish
-    // before commit, which resumes other threads before returning to us.
-    if (!slots.empty()) slots[i]->store(trampoline, std::memory_order_release);
-  }
-
-  if (!ok || DetourTransactionCommit() != NO_ERROR) {
-    if (!ok) DetourTransactionAbort();
-    for (auto* slot : slots) slot->store(nullptr, std::memory_order_release);
-    threads.Close();
-    clear_resolved();
-    fw::log::Printf(fw::log::Level::kError, "hook: failed to commit hooks in %s", module_label);
-    return false;
-  }
-
-  const size_t thread_count = threads.handles.size();
-  threads.Close();
   fw::log::Printf(fw::log::Level::kInfo, "hook: installed %zu hook(s) in %s (%zu other threads)",
-                  resolved.size(), module_label, thread_count);
+                  resolved.size(), module_label, result.thread_count);
   return true;
 }
 
@@ -242,38 +259,19 @@ inline bool InstallBatch(const std::vector<std::pair<void**, void*>>& pairs, con
     if (!real || !*real || !replacement) return false;
     if (JumpsIntoSelf(*real)) return false;
   }
-  std::lock_guard transaction(TransactionLock());
-  ProcessHeapGuard heap;
-  if (DetourTransactionBegin() != NO_ERROR) return false;
-
-  auto threads = internal::OpenOtherThreads();
-  bool ok = threads.complete;
-  for (HANDLE h : threads.handles) {
-    if (DetourUpdateThread(h) != NO_ERROR) ok = false;
+  internal::InstallResult result{};
+  {
+    std::lock_guard transaction(TransactionLock());
+    result = internal::AttachAll(pairs, {});
   }
-  if (DetourUpdateThread(GetCurrentThread()) != NO_ERROR) ok = false;
-  if (ok) {
-    for (const auto& [real, replacement] : pairs) {
-      if (DetourAttach(real, replacement) != NO_ERROR) {
-        ok = false;
-        break;
-      }
-    }
+  if (result.error != NO_ERROR) {
+    fw::log::Printf(fw::log::Level::kError, "hook: batch %s failed for %s (error %ld, %zu other threads)",
+                    result.stage, label, result.error, result.thread_count);
+    return false;
   }
-  if (ok) {
-    ok = (DetourTransactionCommit() == NO_ERROR);
-  } else {
-    DetourTransactionAbort();
-  }
-  const size_t nthreads = threads.handles.size();
-  threads.Close();
-  if (ok) {
-    fw::log::Printf(fw::log::Level::kInfo, "hook: batch installed %zu hook(s) for %s (%zu other threads)",
-                    pairs.size(), label, nthreads);
-  } else {
-    fw::log::Printf(fw::log::Level::kError, "hook: batch install failed for %s", label);
-  }
-  return ok;
+  fw::log::Printf(fw::log::Level::kInfo, "hook: batch installed %zu hook(s) for %s (%zu other threads)",
+                  pairs.size(), label, result.thread_count);
+  return true;
 }
 
 inline constexpr int kMaxGenerations = 4;

@@ -211,7 +211,7 @@ struct CoreState {
 
 struct RetainedCopies {
   std::vector<ComPtr<ID3D12Resource>> resources;
-  uint64_t bytes = 0;
+  uint64_t retained_bytes = 0;
 };
 RetainedCopies* g_retained = nullptr;
 
@@ -224,8 +224,34 @@ void Retain(ComPtr<ID3D12Resource>& resource) {
     const auto size = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
     if (size != UINT64_MAX) bytes = size;
   }
+  // Fallback for the single-mip, single-sample copies and depth staging buffer in CopyInto.
+  if (!bytes) {
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+      bytes = desc.Width;
+    } else {
+      unsigned bytes_per_pixel = 4;
+      switch (desc.Format) {
+        case DXGI_FORMAT_R16_UNORM: bytes_per_pixel = 2; break;
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R32G32_FLOAT: bytes_per_pixel = 8; break;
+        case DXGI_FORMAT_R32G32B32A32_FLOAT: bytes_per_pixel = 16; break;
+        default: break;
+      }
+      bytes = desc.Width * desc.Height * bytes_per_pixel;
+    }
+  }
   g_retained->resources.push_back(std::move(resource));
-  g_retained->bytes += bytes;
+  constexpr uint64_t kWarnStep = 128ull * 1024 * 1024;
+  const uint64_t previous = g_retained->retained_bytes;
+  g_retained->retained_bytes += bytes;
+  const uint64_t retained_bytes = g_retained->retained_bytes;
+  if (previous / kWarnStep != retained_bytes / kWarnStep && log::Enabled(log::Level::kWarn)) {
+    const size_t retained_count = g_retained->resources.size();
+    log::Defer([retained_count, retained_bytes] {
+      log::Printf(log::Level::kWarn, "FrameWarp: retained game-list copies count=%zu bytes=%llu (%.1f MiB); "
+                  "no game fence available for release", retained_count, retained_bytes, retained_bytes / 1048576.0);
+    });
+  }
 }
 
 void RetainCopies(CoreState& state) {
@@ -237,7 +263,7 @@ void RetainCopies(CoreState& state) {
   Retain(state.depth_staging);
   if (!g_retained->resources.empty())
     log::Printf(log::Level::kInfo, "FrameWarp: retained game-list copies count=%zu bytes=%llu",
-                g_retained->resources.size(), g_retained->bytes);
+                g_retained->resources.size(), g_retained->retained_bytes);
 }
 std::atomic<CoreState*> g_state{nullptr};
 
@@ -254,7 +280,7 @@ std::atomic_bool g_keep_hud{true};
 std::atomic<float> g_hold_near_m{0.75f};
 std::atomic_bool g_trace_on{false};
 std::atomic_bool g_viewmodel{false};
-std::atomic<uint64_t> g_third_lead_us{8000};
+std::atomic<uint64_t> g_third_lead_us{kDefaultThirdPersonLeadMs * 1000ull};
 std::atomic_bool g_holes{true};
 std::atomic_bool g_generated_mouse{true};
 std::atomic_bool g_background{false};
@@ -491,7 +517,11 @@ struct Record : TraceRow {
 
 template<class... Args>
 void Summary(const char* format, Args... args) {
-  log::Defer([=] { log::Printf(log::Level::kInfo, format, args...); });
+  const auto dropped = log::DroppedCount();
+  log::Defer([=] {
+    log::Printf(log::Level::kInfo, format, args...);
+    if (dropped) log::Printf(log::Level::kInfo, "FrameWarp: deferred log entries dropped (total)=%llu", dropped);
+  });
 }
 
 void LogNow(runtime::Host& host) {
@@ -503,6 +533,9 @@ void LogNow(runtime::Host& host) {
   auto& c = g_counters;
   std::unique_lock guard(g_lock, std::try_to_lock);
   if (!guard) return;
+  const auto take = [](std::atomic<uint64_t>& counter) {
+    return static_cast<unsigned long long>(counter.exchange(0, std::memory_order_relaxed));
+  };
   Summary(
       "FrameWarp: %llu presents (%llu generated), warped %llu, still %llu, learning %llu, no mouse %llu, not in "
       "front %llu, no camera %llu, no depth %llu, refused %llu, HUD kept %llu; up %s, camera check %d/%d (off %.1f "
@@ -517,12 +550,9 @@ void LogNow(runtime::Host& host) {
       "on %llu (motion vectors tagged %llu, on other lists %llu, copies failed %llu; none of the frame %llu, frame "
       "unknown %llu, no scale %llu), by colour on %llu (in all); the scene kept behind what is held shown on %llu "
       "(in all).",
-      static_cast<unsigned long long>(c.presents.load()), static_cast<unsigned long long>(c.generated.load()),
-      static_cast<unsigned long long>(c.warped.load()), static_cast<unsigned long long>(c.still.load()),
-      static_cast<unsigned long long>(c.learning.load()), static_cast<unsigned long long>(c.no_mouse.load()),
-      static_cast<unsigned long long>(c.no_focus.load()), static_cast<unsigned long long>(c.no_frame.load()),
-      static_cast<unsigned long long>(c.no_depth.load()), static_cast<unsigned long long>(c.refused.load()),
-      static_cast<unsigned long long>(c.hud.load()), g_up.Known() ? "known" : "unknown", g_check.Score(),
+      take(c.presents), take(c.generated), take(c.warped), take(c.still), take(c.learning), take(c.no_mouse),
+      take(c.no_focus), take(c.no_frame), take(c.no_depth), take(c.refused), take(c.hud),
+      g_up.Known() ? "known" : "unknown", g_check.Score(),
       math::PrevClipCheck::kOn, g_check.LastOff(), g_positions.Score(), math::PositionCheck::kOn, g_orbit, g_lag,
       g_lag >= 0 ? g_mouse[g_lag][0].Trust() : 0, g_lag >= 0 ? g_mouse[g_lag][1].Trust() : 0,
       g_lag >= 0 ? g_mouse[g_lag][0].PerCount() * 180 / math::kPi : 0.0,
@@ -530,23 +560,19 @@ void LogNow(runtime::Host& host) {
       static_cast<unsigned long long>(host.busy()), static_cast<unsigned long long>(host.hud_found()),
       static_cast<unsigned long long>(host.hud_reused()), static_cast<unsigned long long>(host.hud_composed()),
       host.hud_share_permille() / 10.0, static_cast<unsigned long long>(host.no_hud()),
-      host.held_permille() / 10.0, static_cast<unsigned long long>(c.by_camera.load()),
-      static_cast<unsigned long long>(c.marker_other.load()), static_cast<unsigned long long>(c.matched.load()),
-      static_cast<unsigned long long>(c.burst.load()),
+      host.held_permille() / 10.0, take(c.by_camera), take(c.marker_other), take(c.matched), take(c.burst),
       g_lead_count ? g_lead_sum_us / 1000.0 / double(g_lead_count) : 0.0, g_interval_us / 1000.0,
       g_warp_count ? g_warp_sum_deg / double(g_warp_count) : 0.0,
       g_warp_count ? g_jump_sum_deg / double(g_warp_count) : 0.0,
       g_warp_count ? g_ahead_sum_ms / double(g_warp_count) : 0.0,
       g_warp_count ? g_age_sum_ms / double(g_warp_count) : 0.0, static_cast<unsigned long long>(g_lead_held),
-      static_cast<unsigned long long>(g_degrees_held), static_cast<unsigned long long>(c.from_game.load()),
-      static_cast<unsigned long long>(c.paused.load()), static_cast<unsigned long long>(host.edges_newer()),
+      static_cast<unsigned long long>(g_degrees_held), take(c.from_game),
+      take(c.paused), static_cast<unsigned long long>(host.edges_newer()),
       static_cast<unsigned long long>(host.edges_older()), static_cast<unsigned long long>(host.holes()),
       static_cast<unsigned long long>(g_third_count),
       static_cast<unsigned long long>(g_third_lead_us.load(std::memory_order_relaxed) / 1000),
       static_cast<unsigned long long>(host.layered()), static_cast<unsigned long long>(g_moving_count),
-      static_cast<unsigned long long>(g_mv_tagged.exchange(0)),
-      static_cast<unsigned long long>(g_mv_other_list.exchange(0)),
-      static_cast<unsigned long long>(g_mv_copy_failed.exchange(0)), static_cast<unsigned long long>(g_mv_no_copy),
+      take(g_mv_tagged), take(g_mv_other_list), take(g_mv_copy_failed), static_cast<unsigned long long>(g_mv_no_copy),
       static_cast<unsigned long long>(g_mv_no_frame), static_cast<unsigned long long>(g_mv_no_scale),
       static_cast<unsigned long long>(host.by_colour()), static_cast<unsigned long long>(host.background()));
   g_lead_sum_us = g_lead_count = 0;
@@ -555,10 +581,6 @@ void LogNow(runtime::Host& host) {
   g_third_count = 0;
   g_moving_count = 0;
   g_mv_no_copy = g_mv_no_frame = g_mv_no_scale = 0;
-  for (auto* counter :
-       {&c.presents, &c.generated, &c.warped, &c.still, &c.learning, &c.no_mouse, &c.no_focus, &c.no_frame,
-        &c.no_depth, &c.refused, &c.hud, &c.matched, &c.by_camera, &c.marker_other, &c.burst, &c.paused, &c.from_game})
-    counter->store(0, std::memory_order_relaxed);
 }
 
 // Keep C++ objects out of the SEH boundaries. An SEH may strand a Host mutex,
@@ -606,6 +628,10 @@ void Retire() {
   if (g_slot.Retire()) SetEvent(g_control->wake);
 }
 
+bool HoldPossible() {
+  return g_config.hold_near_cm > 0 || g_config.view_model || g_config.third_person_hold;
+}
+
 bool Prepare(Control& c) noexcept {
   try {
     ComPtr<ID3D12Device> device = c.device;
@@ -615,8 +641,8 @@ bool Prepare(Control& c) noexcept {
     runtime::PipelineOptions opts{};
     opts.auto_hud_mask = g_config.keep_hud && g_config.auto_hud_mask;
     opts.keep_hud = g_config.keep_hud;
-    opts.hold = g_config.hold_near_cm > 0 || g_config.view_model || g_config.third_person_hold || g_config.hold_moving;
-    opts.hold_moving = g_config.hold_moving;
+    opts.hold = HoldPossible();
+    opts.hold_moving = opts.hold && g_config.hold_moving;
     opts.debug = g_config.debug;
     opts.background = g_config.background && opts.hold;
     opts.view_model = g_config.view_model;
@@ -779,6 +805,8 @@ void Cleanup() {
       } catch (...) {
         log::Warn("FrameWarp: keeping remaining game-list copies until process exit");
       }
+      // Maintenance has joined. Final retention can itself queue a threshold warning.
+      log::Drain();
     }
     g_generated.clear();
     log::Shutdown();
@@ -1080,7 +1108,7 @@ void OnTags(const sl::ResourceTag* tags, uint32_t count, sl::CommandBuffer* cmd_
     if (kind < 0 || tag.resource == nullptr || tag.resource->native == nullptr || tag.resource->state == UINT_MAX)
       continue;
     if ((kind == kHudless || kind == kUi) && !g_keep_hud.load(std::memory_order_relaxed)) continue;
-    if (kind == kMvec && !g_config.hold_moving) continue;
+    if (kind == kMvec && !(HoldPossible() && g_config.hold_moving)) continue;
     if (kind == kMvec) g_mv_tagged.fetch_add(1, std::memory_order_relaxed);
     Copy* slot = &state->copies[kind][0];
     for (Copy& c : state->copies[kind]) {

@@ -34,6 +34,12 @@
 
 ## 版本更新记录
 
+### v1.1.2（双模型交叉审查深度稳定性与工程加固）
+* **消除 Hook 与输入层潜在锁序反转**：将 `fw_hook.hpp` 事务结果日志移至释放 `ProcessHeapGuard` 进程堆锁之后；将 `frame_warp_input.hpp` 的 `GetClassNameA` / `GetModuleHandleExW` / 日志输出全部移至释放 `g_registration` 锁之后，显著降低并发死锁与 Loader Lock 风险。
+* **D3D12 能力自检与显存保留监控**：新增 `D3D12_FEATURE_D3D12_OPTIONS3`（`WriteBufferImmediate`）与 `D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD` 能力检查；修复 `AutoHudMask=1` 时部分 HUD 纹理分配失败未自动调用 `MaskFail()` 降级的问题；为长期保留的旧副本新增字节估算与每 128 MiB 限频告警。
+* **日志实时共享只读与统计加固**：`FrameWarp.log` 改为 `_SH_DENYWR` 共享模式，支持**游戏运行期间直接只读查看实时日志**；新增异步日志队列丢弃计数，并将区间统计全面切换为原子 `exchange(0)`。
+* **全链路默认值与构建审计统一**：统一 C++ 缺失 INI 回退默认 `ThirdPersonLeadMs=9`、收紧 `Hold` / `MotionVectors` 拷贝可达条件；`build.ps1` 将完整 PE 导出（20/20）/ 静态导入白名单 / 0 序号导入 / 敏感词审计前置到覆盖 `dist\` 之前，审计不通过绝不污染成品目录。
+
 ### v1.1.1（《燕云十六声》专项画质、显存与流畅度优化）
 * **解耦共享计算管线与 HUD 自动检测，新增 `AutoHudMask=0`**：彻底修复《燕云十六声》因 `backbuffer` 与 `hudless` 全屏后处理差异触发 HUD 自动检测（超过 50% 像素不同）关闭时，连带把主角防扭曲（`Hold`）、前后帧深度补洞（`Holes`）与屏幕边缘修补（`EdgeFix`）一并停用的问题；默认关闭不适用于燕云的自动 HUD 差分掩码（`AutoHudMask=0`），同时保留原生 `UIColorAndAlpha` 兼容。
 * **菜单 / 地图 / 过场零惩罚恢复**：打开菜单、地图或过场动画期间引擎暂停提交 3D 相机矩阵时，不再计入 32 帧失败滑窗触发 1 秒故障暂停，切回战斗画面后立即 0 ms 恢复 Frame Warp。

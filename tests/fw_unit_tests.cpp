@@ -4,6 +4,7 @@
 #undef NDEBUG
 #endif
 #include <cassert>
+#include <chrono>
 #include <thread>
 #include <latch>
 #include "fw_lifecycle.hpp"
@@ -13,6 +14,7 @@
 #include <fstream>
 
 #include "fw_config.hpp"
+#include "fw_log.hpp"
 #include "frame_warp_math.hpp"
 
 namespace {
@@ -106,6 +108,46 @@ void TestGate() {
   gate.Close();
   gate.Drain();
 }
+
+void TestLogging(const std::filesystem::path& dir) {
+  using namespace fw::log;
+  const auto path = dir / L"FrameWarp.log";
+  for (int threshold = 0; threshold <= 4; ++threshold) {
+    Configure(static_cast<Level>(threshold), path);
+    for (int level = 0; level <= 4; ++level)
+      assert(Enabled(static_cast<Level>(level)) == (level != 0 && level <= threshold));
+  }
+  Configure(Level::kWarn, path);
+  Info("filtered");
+  assert(!std::filesystem::exists(path));
+  Warn("visible");
+  {
+    std::ifstream reader(path);
+    std::string line;
+    assert(std::getline(reader, line) && line.find("visible") != std::string::npos);
+    assert(!std::getline(reader, line));
+    std::ofstream writer(path, std::ios::app);
+    assert(!writer);
+  }
+  Shutdown();
+
+  const auto before = DroppedCount();
+  assert(TryReserve([](void*) {}) != nullptr);
+  std::thread producer([] { Defer([] {}); });
+  producer.join();
+  Commit();
+  assert(DroppedCount() == before + 1);
+  Drain();
+
+  unsigned executed = 0;
+  for (int i = 0; i < 513; ++i) Defer([&executed] { ++executed; });
+  assert(DroppedCount() == before + 2 && executed == 0);
+  Drain();
+  assert(executed == 512);
+  Defer([&executed] { ++executed; });
+  Drain();
+  assert(executed == 513 && DroppedCount() == before + 2);
+}
 }  // namespace
 
 int main() {
@@ -113,8 +155,14 @@ int main() {
   TestSlot();
   TestGate();
   // 1. Test INI config parsing and clamping
-  const auto temp_dir = std::filesystem::temp_directory_path() / L"fw_unit_test_ini";
-  std::filesystem::create_directories(temp_dir);
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto temp_dir = std::filesystem::current_path() / ("fw_unit_test_ini_" + std::to_string(stamp));
+  assert(std::filesystem::create_directory(temp_dir));
+  const auto defaults = fw::LoadConfig(temp_dir);
+  assert(defaults.source_ini.empty() && defaults.enabled);
+  assert(defaults.third_person_lead_ms == 9 && !defaults.auto_hud_mask);
+  assert(defaults.log_level == 3 && defaults.summary_interval_ms == 10000);
+  TestLogging(temp_dir);
   {
     std::ofstream out(temp_dir / L"FrameWarp.ini");
     out << "[FrameWarp]\n"
@@ -163,8 +211,20 @@ int main() {
     out << "[FrameWarp]\nAutoHudMask=1\n";
   }
   const auto cfg2 = fw::LoadConfig(temp_dir);
-  assert(cfg2.auto_hud_mask == true);
-  std::filesystem::remove_all(temp_dir);
+  assert(cfg2.auto_hud_mask && cfg2.third_person_lead_ms == 9);
+  assert(cfg2.source_ini == temp_dir / L"FrameWarp.ini");
+  {
+    std::ofstream out(temp_dir / L"FrameWarp.ini", std::ios::trunc);
+    out << "[FrameWarp]\nThirdPersonLeadMs=201\nHoldNearCm=0\nHoldMoving=1\nThirdPersonHold=0\n"
+        << "[Logging]\nLevel=8\nSummaryIntervalMs=1\n";
+  }
+  const auto clamped = fw::LoadConfig(temp_dir);
+  assert(clamped.third_person_lead_ms == 200 && !clamped.auto_hud_mask);
+  assert(!clamped.third_person_hold && !clamped.view_model && clamped.hold_moving && clamped.hold_near_cm == 0);
+  assert(clamped.log_level == 4 && clamped.summary_interval_ms == 1000);
+  std::filesystem::remove(temp_dir / L"FrameWarp.ini");
+  std::filesystem::remove(temp_dir / L"FrameWarp.log");
+  assert(std::filesystem::remove(temp_dir));
 
   // 2. Test FrameWarp math sanity (identity axes, turned angle)
   using namespace fw::math;
@@ -177,6 +237,6 @@ int main() {
   const float angle = static_cast<float>(AngleBetween(id, turned));
   assert(std::fabs(angle - yaw) < 1e-4f);
 
-  std::printf("fw_unit_tests PASSED (INI + FrameWarp math + warmup + leases + HUD outcomes)\n");
+  std::printf("fw_unit_tests PASSED (INI + logging + FrameWarp math + warmup + leases + HUD outcomes)\n");
   return 0;
 }

@@ -55,7 +55,7 @@ FrameWarpConfig LoadConfig(const std::filesystem::path& base_dir) {
   cfg.hold_grow_px = ClampInt(ReadInt(ini, kFw, L"HoldGrowPx", 2), 0, 64);
   cfg.third_person_hold = ReadInt(ini, kFw, L"ThirdPersonHold", 1) != 0;
   cfg.hold_moving = ReadInt(ini, kFw, L"HoldMoving", 1) != 0;
-  cfg.third_person_lead_ms = ClampInt(ReadInt(ini, kFw, L"ThirdPersonLeadMs", 8), 0, 200);
+  cfg.third_person_lead_ms = ClampInt(ReadInt(ini, kFw, L"ThirdPersonLeadMs", cfg.third_person_lead_ms), 0, 200);
   cfg.holes = ReadInt(ini, kFw, L"Holes", 1) != 0;
   cfg.generated_mouse_only = ReadInt(ini, kFw, L"GeneratedMouseOnly", 1) != 0;
   cfg.background = ReadInt(ini, kFw, L"Background", 0) != 0;

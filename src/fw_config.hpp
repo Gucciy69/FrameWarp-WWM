@@ -6,6 +6,8 @@
 
 namespace fw {
 
+inline constexpr int kDefaultThirdPersonLeadMs = 9;
+
 struct FrameWarpConfig {
   // 16 keys 1:1 matching MFGAdaUnlock [FrameWarp]
   bool enabled = true;
@@ -17,7 +19,7 @@ struct FrameWarpConfig {
   int hold_grow_px = 2;           // 0..64
   bool third_person_hold = true;  // 0/1
   bool hold_moving = true;        // 0/1
-  int third_person_lead_ms = 8;   // 0..200
+  int third_person_lead_ms = kDefaultThirdPersonLeadMs; // 0..200
   bool holes = true;              // 0/1
   bool generated_mouse_only = true; // 0/1
   bool view_model = false;        // 0/1

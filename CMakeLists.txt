@@ -149,6 +149,7 @@ target_link_libraries(fw_dxgi_proxy PRIVATE
 enable_testing()
 add_executable(fw_unit_tests
   tests/fw_unit_tests.cpp
+  src/fw_log.cpp
   src/fw_config.cpp
 )
 target_include_directories(fw_unit_tests PRIVATE
